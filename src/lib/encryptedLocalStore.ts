@@ -17,6 +17,7 @@
  */
 
 import { Buffer } from 'buffer';
+import type { MedicalRecord } from '@/types';
 
 const ENVELOPE_VERSION = 1;
 const IV_BYTES = 12;
@@ -351,3 +352,269 @@ export function createMemoryArtifactProvider(): ArtifactStorageProvider {
   };
 }
 
+
+
+/* ── Record Versioning & Amendment History Store (#290) ──────────── */
+
+export type AmendableRecordField = 'notes' | 'diagnosis' | 'prescription' | 'addendum';
+
+export interface RecordVersionSnapshot {
+  diagnosis: string;
+  prescription?: string;
+  notes?: string;
+}
+
+export interface RecordVersionEntry {
+  /** Strictly monotonic version number starting at 1 (1, 2, 3, ...). */
+  version: number;
+  /** Content-addressed identifier for this version payload. */
+  cid: string;
+  /** Pointer to the immediate parent version's CID (`null` for genesis v1). */
+  parentCid: string | null;
+  recordId: string;
+  amendedField?: AmendableRecordField;
+  /** Mandatory clinical rationale explaining why the amendment was made. */
+  rationale: string;
+  author: string;
+  authorAddress: string;
+  timestamp: string;
+  snapshot: RecordVersionSnapshot;
+  previousValue?: string;
+  amendedValue?: string;
+}
+
+export interface AppendAmendmentInput {
+  amendedField: AmendableRecordField;
+  newValue: string;
+  rationale: string;
+  author?: string;
+  authorAddress?: string;
+  timestamp?: string;
+}
+
+export interface VersionChainVerification {
+  valid: boolean;
+  errors: string[];
+}
+
+export interface RecordVersionStore {
+  getHistory(owner: string, recordId: string): Promise<RecordVersionEntry[]>;
+  initializeRecord(
+    owner: string,
+    record: MedicalRecord,
+    authorAddress?: string,
+  ): Promise<RecordVersionEntry>;
+  appendAmendment(
+    owner: string,
+    record: MedicalRecord,
+    input: AppendAmendmentInput,
+  ): Promise<RecordVersionEntry>;
+  clearHistory(owner: string, recordId: string): void;
+}
+
+/**
+ * Computes a deterministic CIDv1-style content identifier from canonical version data.
+ */
+export async function computeVersionCid(payload: {
+  recordId: string;
+  version: number;
+  parentCid: string | null;
+  rationale: string;
+  snapshot: RecordVersionSnapshot;
+  timestamp: string;
+}): Promise<string> {
+  const canonical = JSON.stringify({
+    recordId: payload.recordId,
+    version: payload.version,
+    parentCid: payload.parentCid,
+    rationale: payload.rationale,
+    snapshot: {
+      diagnosis: payload.snapshot.diagnosis,
+      prescription: payload.snapshot.prescription ?? '',
+      notes: payload.snapshot.notes ?? '',
+    },
+    timestamp: payload.timestamp,
+  });
+  const encoded = new TextEncoder().encode(canonical);
+  const digest = await crypto.subtle.digest('SHA-256', encoded);
+  const hex = Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return `bafk${hex.slice(0, 52)}`;
+}
+
+/**
+ * Verifies monotonic version numbers, genesis parent pointer, CID linkage, and non-empty rationales.
+ */
+export function verifyVersionChain(history: RecordVersionEntry[]): VersionChainVerification {
+  const errors: string[] = [];
+
+  for (let i = 0; i < history.length; i++) {
+    const entry = history[i]!;
+    const expectedVersion = i + 1;
+    if (entry.version !== expectedVersion) {
+      errors.push(
+        `Non-monotonic version at index ${i}: expected v${expectedVersion}, got v${entry.version}.`,
+      );
+    }
+
+    if (i === 0) {
+      if (entry.parentCid !== null) {
+        errors.push(`Genesis version v1 must have parentCid === null (got ${entry.parentCid}).`);
+      }
+    } else {
+      const prev = history[i - 1]!;
+      if (entry.parentCid !== prev.cid) {
+        errors.push(
+          `Broken parent CID pointer at v${entry.version}: expected ${prev.cid}, got ${String(entry.parentCid)}.`,
+        );
+      }
+      if (!entry.rationale || entry.rationale.trim().length === 0) {
+        errors.push(`Amendment v${entry.version} is missing a required amendment rationale.`);
+      }
+    }
+  }
+
+  return { valid: errors.length === 0, errors };
+}
+
+function buildSnapshotFromRecord(record: MedicalRecord): RecordVersionSnapshot {
+  return {
+    diagnosis: record.diagnosis,
+    ...(record.prescription !== undefined ? { prescription: record.prescription } : {}),
+    ...(record.notes !== undefined ? { notes: record.notes } : {}),
+  };
+}
+
+/**
+ * Creates an encrypted, per-wallet store for monotonic record versions and amendment history.
+ */
+export function createRecordVersionStore(options?: {
+  namespace?: string;
+  keyProvider?: LocalKeyProvider;
+  storage?: () => Storage;
+}): RecordVersionStore {
+  const encryptedStore = createEncryptedLocalStore<RecordVersionEntry[]>({
+    namespace: options?.namespace ?? 'heliora-record-versions',
+    ...(options?.keyProvider !== undefined ? { keyProvider: options.keyProvider } : {}),
+    ...(options?.storage !== undefined ? { storage: options.storage } : {}),
+  });
+
+  const slotKey = (owner: string, recordId: string) => `${owner}:${recordId}`;
+
+  return {
+    async getHistory(owner, recordId) {
+      const loaded = await encryptedStore.load(slotKey(owner, recordId));
+      return loaded ?? [];
+    },
+
+    async initializeRecord(owner, record, authorAddress) {
+      const existing = await this.getHistory(owner, record.id);
+      if (existing.length > 0) {
+        return existing[0]!;
+      }
+
+      const timestamp = record.date ? new Date(record.date).toISOString() : new Date().toISOString();
+      const snapshot = buildSnapshotFromRecord(record);
+      const rationale = 'Initial clinical record version';
+      const cid = await computeVersionCid({
+        recordId: record.id,
+        version: 1,
+        parentCid: null,
+        rationale,
+        snapshot,
+        timestamp,
+      });
+
+      const genesis: RecordVersionEntry = {
+        version: 1,
+        cid,
+        parentCid: null,
+        recordId: record.id,
+        rationale,
+        author: record.doctorName || 'Attending Physician',
+        authorAddress: authorAddress || record.patientAddress,
+        timestamp,
+        snapshot,
+      };
+
+      await encryptedStore.save(slotKey(owner, record.id), [genesis]);
+      return genesis;
+    },
+
+    async appendAmendment(owner, record, input) {
+      const trimmedRationale = input.rationale.trim();
+      if (!trimmedRationale) {
+        throw new EncryptedStoreError('Amendment rationale is required.');
+      }
+      const trimmedNewValue = input.newValue.trim();
+      if (!trimmedNewValue) {
+        throw new EncryptedStoreError('Amended content is required.');
+      }
+
+      let history = await this.getHistory(owner, record.id);
+      if (history.length === 0) {
+        const genesis = await this.initializeRecord(owner, record, input.authorAddress);
+        history = [genesis];
+      }
+
+      const previous = history[history.length - 1]!;
+      const nextVersion = previous.version + 1;
+      const prevSnap = previous.snapshot;
+
+      let previousValue = '';
+      const nextSnapshot: RecordVersionSnapshot = { ...prevSnap };
+
+      if (input.amendedField === 'diagnosis') {
+        previousValue = prevSnap.diagnosis;
+        nextSnapshot.diagnosis = trimmedNewValue;
+      } else if (input.amendedField === 'prescription') {
+        previousValue = prevSnap.prescription ?? '';
+        nextSnapshot.prescription = trimmedNewValue;
+      } else if (input.amendedField === 'notes') {
+        previousValue = prevSnap.notes ?? '';
+        nextSnapshot.notes = trimmedNewValue;
+      } else {
+        // addendum appends to existing notes while preserving prior text
+        previousValue = prevSnap.notes ?? '';
+        nextSnapshot.notes = previousValue
+          ? `${previousValue}\n[Addendum] ${trimmedNewValue}`
+          : `[Addendum] ${trimmedNewValue}`;
+      }
+
+      const timestamp = input.timestamp ?? new Date().toISOString();
+      const cid = await computeVersionCid({
+        recordId: record.id,
+        version: nextVersion,
+        parentCid: previous.cid,
+        rationale: trimmedRationale,
+        snapshot: nextSnapshot,
+        timestamp,
+      });
+
+      const nextEntry: RecordVersionEntry = {
+        version: nextVersion,
+        cid,
+        parentCid: previous.cid,
+        recordId: record.id,
+        amendedField: input.amendedField,
+        rationale: trimmedRationale,
+        author: input.author || record.doctorName || 'Attending Physician',
+        authorAddress: input.authorAddress || record.patientAddress,
+        timestamp,
+        snapshot: nextSnapshot,
+        previousValue,
+        amendedValue:
+          input.amendedField === 'addendum' ? (nextSnapshot.notes ?? trimmedNewValue) : trimmedNewValue,
+      };
+
+      const updated = [...history, nextEntry];
+      await encryptedStore.save(slotKey(owner, record.id), updated);
+      return nextEntry;
+    },
+
+    clearHistory(owner, recordId) {
+      encryptedStore.clear(slotKey(owner, recordId));
+    },
+  };
+}
