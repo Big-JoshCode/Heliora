@@ -41,6 +41,10 @@ import { EmptyRecordState } from '@/components/records/EmptyRecordState';
 import RecoveryBackupWizard from '@/components/recovery/RecoveryBackupWizard';
 import ClinicalTrialEnrollment from '@/components/trials/ClinicalTrialEnrollment';
 import AccessAuditTimeline from '@/components/records/AccessAuditTimeline';
+import MedicalTimeline, {
+  inferTimelineCategory,
+  type MedicalTimelineEvent,
+} from '@/components/patient/MedicalTimeline';
 
 /* ─── Sparkline ─────────────────────────────────────────────────── */
 function Sparkline({ values, color }: { values: number[]; color: string }) {
@@ -277,6 +281,28 @@ export default function PatientDashboard() {
     : fallbackRecords;
 
   const totalRecords = recordsData?.pages[0]?.total ?? records.length;
+
+  const timelineEvents = useMemo<MedicalTimelineEvent[]>(() => {
+    if (recordsData) {
+      return search.results.map((r) => ({
+        id: r.id,
+        title: r.diagnosis,
+        provider: r.doctorName,
+        date: r.date,
+        category: inferTimelineCategory(r),
+        summary: r.notes ?? r.prescription,
+        status: 'verified' as const,
+      }));
+    }
+    return fallbackRecords.map((r) => ({
+      id: r.id,
+      title: r.type,
+      provider: r.doctor,
+      date: r.date,
+      category: inferTimelineCategory({ type: r.type }),
+      status: r.status === 'verified' ? ('verified' as const) : ('pending' as const),
+    }));
+  }, [recordsData, search.results]);
 
   return (
     <div>
@@ -567,6 +593,13 @@ export default function PatientDashboard() {
           </div>
         </div>
       </div>
+
+      {/* ── Interactive medical timeline (#285) ──────────────────── */}
+      {!recordsLoading && timelineEvents.length > 0 && (
+        <div className="mb-6">
+          <MedicalTimeline events={timelineEvents} />
+        </div>
+      )}
 
       {/* ── Emergency recovery backup ─────────────────────────────── */}
       {publicKey && (
