@@ -1984,3 +1984,343 @@ export async function verifyGeoResidencyProof(
   );
 }
 
+
+
+/* ─── Anonymous Clinical Trial Eligibility Verification (#206) ────────── */
+
+export const CLINICAL_TRIAL_CIRCUIT = 'clinical_trial_eligibility';
+export const CLINICAL_TRIAL_BIOMARKER_COUNT = 3;
+export const CLINICAL_TRIAL_CONDITION_BITS = 16;
+
+const MAX_UINT16 = 65535;
+const MAX_UINT32 = 4294967295;
+
+export interface ClinicalTrialRequirements {
+  trialId: number | bigint;
+  minAge: number;
+  maxAge: number;
+  biomarkerMins: readonly [number, number, number];
+  biomarkerMaxs: readonly [number, number, number];
+  /** Bitmask of condition bits that MUST be set in the patient's profile. */
+  requiredConditionsMask: number;
+  /** Bitmask of condition bits that MUST NOT be set in the patient's profile. */
+  excludedConditionsMask: number;
+}
+
+export interface PatientClinicalProfile {
+  age: number;
+  biomarkers: readonly [number, number, number];
+  conditionBitmask: number;
+  patientSalt: string | bigint;
+}
+
+export interface ClinicalTrialCircuitInput {
+  age: string;
+  biomarkers: [string, string, string];
+  conditionBitmask: string;
+  patientSalt: string;
+  minAge: string;
+  maxAge: string;
+  biomarkerMins: [string, string, string];
+  biomarkerMaxs: [string, string, string];
+  requiredConditionsMask: string;
+  excludedConditionsMask: string;
+  trialRequirementsHash: string;
+  trialId: string;
+}
+
+export interface ClinicalTrialWitnessResult {
+  satisfied: boolean;
+  violations: string[];
+  trialRequirementsHash: string;
+  patientNullifier: string;
+  circuitInput: ClinicalTrialCircuitInput;
+}
+
+export interface ClinicalTrialProofToken {
+  kind: 'clinicalTrialEligibility';
+  proof: unknown;
+  publicSignals: string[];
+  trialRequirementsHash: string;
+  trialId: string;
+  patientNullifier: string;
+  protocol: ProvingSystem;
+}
+
+/**
+ * Computes the Poseidon commitment for clinical trial requirements matching
+ * `circuits/clinical_trial_eligibility.circom` (`Poseidon(10)`).
+ */
+export async function computeTrialRequirementsHash(
+  requirements: ClinicalTrialRequirements,
+): Promise<string> {
+  const inputs: PoseidonInput[] = [
+    BigInt(requirements.minAge),
+    BigInt(requirements.maxAge),
+    BigInt(requirements.biomarkerMins[0]),
+    BigInt(requirements.biomarkerMins[1]),
+    BigInt(requirements.biomarkerMins[2]),
+    BigInt(requirements.biomarkerMaxs[0]),
+    BigInt(requirements.biomarkerMaxs[1]),
+    BigInt(requirements.biomarkerMaxs[2]),
+    BigInt(requirements.requiredConditionsMask),
+    BigInt(requirements.excludedConditionsMask),
+  ];
+  return poseidonHash(inputs);
+}
+
+/**
+ * Computes the trial-scoped anonymous patient nullifier matching
+ * `Poseidon(2)(patientSalt, trialId)` in the Circom circuit.
+ */
+export async function computeClinicalTrialNullifier(
+  patientSalt: string | bigint,
+  trialId: number | bigint,
+): Promise<string> {
+  return poseidonHash([BigInt(patientSalt), BigInt(trialId)]);
+}
+
+/**
+ * Evaluates all Circom R1CS constraints for `ClinicalTrialEligibility(3, 16)`
+ * and builds the sanitized witness input object.
+ */
+export async function buildClinicalTrialWitness(
+  profile: PatientClinicalProfile,
+  requirements: ClinicalTrialRequirements,
+  expectedRequirementsHash?: string,
+): Promise<ClinicalTrialWitnessResult> {
+  const violations: string[] = [];
+
+  if (!Number.isInteger(profile.age) || profile.age < 0 || profile.age > MAX_UINT16) {
+    violations.push('Patient age must be an integer within [0, 65535].');
+  }
+  if (
+    !Number.isInteger(requirements.minAge) ||
+    !Number.isInteger(requirements.maxAge) ||
+    requirements.minAge < 0 ||
+    requirements.maxAge > MAX_UINT16 ||
+    requirements.minAge > requirements.maxAge
+  ) {
+    violations.push('Trial age bounds must be valid 16-bit integers with minAge <= maxAge.');
+  }
+  if (profile.age < requirements.minAge || profile.age > requirements.maxAge) {
+    violations.push(
+      `Patient age ${profile.age} is outside trial range [${requirements.minAge}, ${requirements.maxAge}].`,
+    );
+  }
+
+  for (let i = 0; i < CLINICAL_TRIAL_BIOMARKER_COUNT; i++) {
+    const val = profile.biomarkers[i]!;
+    const min = requirements.biomarkerMins[i]!;
+    const max = requirements.biomarkerMaxs[i]!;
+    if (!Number.isInteger(val) || val < 0 || val > MAX_UINT32) {
+      violations.push(`Biomarker #${i} must be a 32-bit unsigned integer.`);
+    }
+    if (!Number.isInteger(min) || !Number.isInteger(max) || min < 0 || max > MAX_UINT32) {
+      violations.push(`Biomarker #${i} bounds must be 32-bit unsigned integers.`);
+    }
+    if (val < min || val > max) {
+      violations.push(`Biomarker #${i} value ${val} is outside trial range [${min}, ${max}].`);
+    }
+  }
+
+  const maxMask = (1 << CLINICAL_TRIAL_CONDITION_BITS) - 1;
+  if (
+    !Number.isInteger(profile.conditionBitmask) ||
+    profile.conditionBitmask < 0 ||
+    profile.conditionBitmask > maxMask
+  ) {
+    violations.push('Patient conditionBitmask must be a 16-bit unsigned integer.');
+  }
+  if (
+    !Number.isInteger(requirements.requiredConditionsMask) ||
+    requirements.requiredConditionsMask < 0 ||
+    requirements.requiredConditionsMask > maxMask
+  ) {
+    violations.push('Trial requiredConditionsMask must be a 16-bit unsigned integer.');
+  }
+  if (
+    !Number.isInteger(requirements.excludedConditionsMask) ||
+    requirements.excludedConditionsMask < 0 ||
+    requirements.excludedConditionsMask > maxMask
+  ) {
+    violations.push('Trial excludedConditionsMask must be a 16-bit unsigned integer.');
+  }
+
+  // Required conditions: every 1-bit in requiredConditionsMask must be 1 in conditionBitmask
+  if ((profile.conditionBitmask & requirements.requiredConditionsMask) !== requirements.requiredConditionsMask) {
+    violations.push('Patient is missing one or more required trial conditions.');
+  }
+  // Excluded conditions: no 1-bit in excludedConditionsMask may be 1 in conditionBitmask
+  if ((profile.conditionBitmask & requirements.excludedConditionsMask) !== 0) {
+    violations.push('Patient has one or more excluded trial conditions.');
+  }
+
+  const computedHash = await computeTrialRequirementsHash(requirements);
+  const trialRequirementsHash = expectedRequirementsHash ?? computedHash;
+  if (expectedRequirementsHash !== undefined && expectedRequirementsHash !== computedHash) {
+    violations.push('Trial requirements do not match the public trialRequirementsHash.');
+  }
+
+  const patientNullifier = await computeClinicalTrialNullifier(
+    profile.patientSalt,
+    requirements.trialId,
+  );
+
+  const circuitInput: ClinicalTrialCircuitInput = {
+    age: String(profile.age),
+    biomarkers: [
+      String(profile.biomarkers[0]),
+      String(profile.biomarkers[1]),
+      String(profile.biomarkers[2]),
+    ],
+    conditionBitmask: String(profile.conditionBitmask),
+    patientSalt: BigInt(profile.patientSalt).toString(),
+    minAge: String(requirements.minAge),
+    maxAge: String(requirements.maxAge),
+    biomarkerMins: [
+      String(requirements.biomarkerMins[0]),
+      String(requirements.biomarkerMins[1]),
+      String(requirements.biomarkerMins[2]),
+    ],
+    biomarkerMaxs: [
+      String(requirements.biomarkerMaxs[0]),
+      String(requirements.biomarkerMaxs[1]),
+      String(requirements.biomarkerMaxs[2]),
+    ],
+    requiredConditionsMask: String(requirements.requiredConditionsMask),
+    excludedConditionsMask: String(requirements.excludedConditionsMask),
+    trialRequirementsHash,
+    trialId: BigInt(requirements.trialId).toString(),
+  };
+
+  return {
+    satisfied: violations.length === 0,
+    violations,
+    trialRequirementsHash,
+    patientNullifier,
+    circuitInput,
+  };
+}
+
+/**
+ * Generates a Groth16 (or PLONK) zero-knowledge proof of anonymous clinical trial
+ * eligibility using `circuits/clinical_trial_eligibility.circom`.
+ */
+export async function generateClinicalTrialEligibilityProof(
+  profile: PatientClinicalProfile,
+  requirements: ClinicalTrialRequirements,
+  artifactsUrl = ARTIFACTS_URL,
+  options: GenerateProofOptions = {},
+): Promise<ClinicalTrialProofToken> {
+  const witness = await buildClinicalTrialWitness(profile, requirements);
+  if (!witness.satisfied) {
+    throw new Error(
+      `Clinical trial eligibility witness does not satisfy circuit constraints: ${witness.violations.join('; ')}`,
+    );
+  }
+
+  const sanitized = sanitizeCircuitInput(
+    witness.circuitInput as unknown as Record<string, unknown>,
+  );
+
+  const wasmArtifact = await loadCircuitArtifact(CLINICAL_TRIAL_CIRCUIT, 'wasm', {
+    ...options,
+    artifactsUrl,
+  });
+  const zkeyExt = options.provingSystem === 'plonk' ? 'plonk.zkey' : 'zkey';
+  const zkeyArtifact = await loadCircuitArtifact(CLINICAL_TRIAL_CIRCUIT, zkeyExt as never, {
+    ...options,
+    artifactsUrl,
+  });
+
+  const wasmInput =
+    wasmArtifact instanceof ArrayBuffer ? new Uint8Array(wasmArtifact) : wasmArtifact;
+  const zkeyInput =
+    zkeyArtifact instanceof ArrayBuffer ? new Uint8Array(zkeyArtifact) : zkeyArtifact;
+
+  try {
+    let proof: unknown;
+    let publicSignals: string[];
+
+    if (options.provingSystem === 'plonk') {
+      const { plonk } = await import('snarkjs');
+      const res = await plonk.fullProve(sanitized, wasmInput as never, zkeyInput as never);
+      proof = res.proof;
+      publicSignals = res.publicSignals;
+    } else {
+      const { groth16 } = await import('snarkjs');
+      const res = await groth16.fullProve(sanitized, wasmInput as never, zkeyInput as never);
+      proof = res.proof;
+      publicSignals = res.publicSignals;
+    }
+
+    return {
+      kind: 'clinicalTrialEligibility',
+      proof,
+      publicSignals,
+      trialRequirementsHash: witness.trialRequirementsHash,
+      trialId: witness.circuitInput.trialId,
+      patientNullifier: witness.patientNullifier,
+      protocol: options.provingSystem ?? 'groth16',
+    };
+  } catch (err) {
+    if (isWasmMemoryError(err)) {
+      const mem = checkDeviceMemory();
+      throw new ZkMemoryError(undefined, mem.deviceMemoryGb);
+    }
+    throw err;
+  }
+}
+
+/**
+ * Verifies a clinical trial eligibility proof against the expected public
+ * `trialRequirementsHash` and `trialId`.
+ *
+ * Public signal ordering from Circom (`outputs` first, then `public inputs`):
+ *   [0] eligible ("1")
+ *   [1] patientNullifier
+ *   [2] trialRequirementsHash
+ *   [3] trialId
+ */
+export async function verifyClinicalTrialEligibilityProof(
+  token: ClinicalTrialProofToken,
+  expectedTrialRequirementsHash: string,
+  expectedTrialId: number | bigint,
+  verificationKey?: object,
+  options?: VerificationOptions,
+): Promise<boolean> {
+  if (!arePublicSignalsCanonical(token.publicSignals)) return false;
+  if (token.publicSignals.length < 4) return false;
+
+  const [eligibleSignal, , reqHashSignal, trialIdSignal] = token.publicSignals;
+  if (
+    eligibleSignal !== '1' ||
+    reqHashSignal !== expectedTrialRequirementsHash ||
+    trialIdSignal !== BigInt(expectedTrialId).toString()
+  ) {
+    return false;
+  }
+
+  const vkey =
+    verificationKey ??
+    options?.verificationKey ??
+    (await loadVerificationKey(artifact(CLINICAL_TRIAL_CIRCUIT, 'vkey.json')));
+
+  const isPlonk =
+    options?.provingSystem === 'plonk' ||
+    token.protocol === 'plonk' ||
+    (vkey as { protocol?: string })?.protocol === 'plonk';
+
+  if (isPlonk) {
+    const { plonk } = await import('snarkjs');
+    return plonk.verify(vkey, token.publicSignals, token.proof as never);
+  }
+
+  const { groth16 } = await import('snarkjs');
+  return groth16.verify(
+    vkey,
+    token.publicSignals,
+    token.proof as Parameters<typeof groth16.verify>[2],
+  );
+}
