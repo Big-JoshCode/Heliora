@@ -4,6 +4,7 @@ export const dynamic = 'force-dynamic';
 
 import { useMemo } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { useInfiniteQuery } from '@tanstack/react-query';
 import { fetchRecordsPaginated } from '@/services/api.service';
 import { useWalletStore } from '@/store/useWalletStore';
@@ -244,6 +245,7 @@ const typeColor: Record<string, string> = {
 };
 
 export default function PatientDashboard() {
+  const router = useRouter();
   const { publicKey } = useWalletStore();
 
   const {
@@ -408,7 +410,11 @@ export default function PatientDashboard() {
           {recordsLoading ? (
             <DashboardSkeleton rows={4} />
           ) : records.length === 0 ? (
-            <EmptyRecordState />
+            <EmptyRecordState
+              onBookAppointment={() => router.push('/dashboard/patient/appointments')}
+              onUploadRecords={() => router.push('/dashboard/patient/records?action=upload')}
+              onConnectEhr={() => router.push('/dashboard/patient/records?action=ehr')}
+            />
           ) : (
             <table className="data-table w-full">
               <thead>
