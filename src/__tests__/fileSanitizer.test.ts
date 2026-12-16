@@ -4,7 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PDFDocument, PDFName, PDFString } from 'pdf-lib';
-import { sanitizeFile, UnsafeFileError } from '@/lib/fileSanitizer';
+import { sanitizeFile, UnsafeFileError, verifyMagicBytes } from '@/lib/fileSanitizer';
 import { validateRow } from '@/lib/bulkRecordParser';
 
 // Fixtures were generated with Pillow/piexif (JPEG, PNG) and pydicom 3.0 (DICOM); see implementation.md.
@@ -223,5 +223,93 @@ describe('bulk import macro detection (#29)', () => {
     expect(
       validateRow({ date: '2024-01-01', doctorName: 'Dr A', diagnosis: 'Flu (A-type)' }, 0)._valid,
     ).toBe(true);
+  });
+});
+
+describe('hardened magic bytes & malicious polyglot fixtures (#284)', () => {
+  const crcTable = Uint32Array.from({ length: 256 }, (_, n) => {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    return c >>> 0;
+  });
+  const crc32 = (bytes: Uint8Array): number => {
+    let c = 0xffffffff;
+    for (const v of bytes) c = crcTable[(c ^ v) & 0xff]! ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const pngChunk = (type: string, data: Uint8Array): Uint8Array => {
+    const out = new Uint8Array(12 + data.length);
+    const view = new DataView(out.buffer);
+    view.setUint32(0, data.length);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(data, 8);
+    view.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+    return out;
+  };
+
+  it('verifies binary magic numbers for PNG, JPEG, PDF, and DICOM', () => {
+    expect(verifyMagicBytes(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]))).toBe('jpeg');
+    expect(verifyMagicBytes(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe('png');
+    expect(verifyMagicBytes(new TextEncoder().encode('%PDF-1.7\n'))).toBe('pdf');
+    const dicom = new Uint8Array(132);
+    dicom.set(new TextEncoder().encode('DICM'), 128);
+    expect(verifyMagicBytes(dicom)).toBe('dicom');
+    expect(verifyMagicBytes(new TextEncoder().encode('%PDF-<script>alert(1)</script>'))).toBeNull();
+    expect(verifyMagicBytes(new Uint8Array([0xff, 0xd8, 0xff, 0x00]))).toBeNull();
+  });
+
+  it('blocks a JPEG/HTML script polyglot hidden inside a COM comment segment', async () => {
+    const scriptComment = new TextEncoder().encode('<script>alert("xss")</script>');
+    const segLen = scriptComment.length + 2;
+    const jpegPolyglot = new Uint8Array([
+      0xff, 0xd8,
+      0xff, 0xfe, (segLen >> 8) & 0xff, segLen & 0xff,
+      ...scriptComment,
+      0xff, 0xd9,
+    ]);
+    const threats = await rejection(new File([jpegPolyglot], 'polyglot.jpg', { type: 'image/jpeg' }));
+    expect(threats).toContain('embedded script in JPEG metadata segment');
+  });
+
+  it('blocks a PNG/HTML script polyglot embedded in a valid-CRC tEXt chunk', async () => {
+    const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const ihdr = pngChunk('IHDR', new Uint8Array([0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]));
+    const textPayload = new TextEncoder().encode('Comment\0<script>alert(1)</script>');
+    const textChunk = pngChunk('tEXt', textPayload);
+    const iend = pngChunk('IEND', new Uint8Array(0));
+    const pngPolyglot = new Uint8Array(sig.length + ihdr.length + textChunk.length + iend.length);
+    let o = 0;
+    for (const part of [sig, ihdr, textChunk, iend]) {
+      pngPolyglot.set(part, o);
+      o += part.length;
+    }
+    const threats = await rejection(new File([pngPolyglot], 'xss.png', { type: 'image/png' }));
+    expect(threats).toContain('embedded script in PNG tEXt chunk');
+  });
+
+  it('blocks a PDF with a malicious javascript: URI action', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage();
+    doc.catalog.set(
+      PDFName.of('OpenAction'),
+      doc.context.obj({ S: 'URI', URI: PDFString.of('javascript:alert(1)') }),
+    );
+    const threats = await rejection(
+      new File([new Uint8Array(await doc.save())], 'uri-xss.pdf', { type: 'application/pdf' }),
+    );
+    expect(threats).toContain('malicious JavaScript URI action');
+  });
+
+  it('blocks a PDF/HTML polyglot appended after %%EOF', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage();
+    const pdfBytes = new Uint8Array(await doc.save());
+    const trailer = new TextEncoder().encode('\n<html><script>alert(1)</script></html>');
+    const polyglot = new Uint8Array(pdfBytes.length + trailer.length);
+    polyglot.set(pdfBytes, 0);
+    polyglot.set(trailer, pdfBytes.length);
+
+    const threats = await rejection(new File([polyglot], 'polyglot.pdf', { type: 'application/pdf' }));
+    expect(threats).toContain('embedded script hidden after PDF %%EOF marker');
   });
 });
