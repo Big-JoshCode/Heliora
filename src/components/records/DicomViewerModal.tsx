@@ -4,10 +4,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Contrast, Maximize2, RotateCcw, Tag, X, ZoomIn, ZoomOut } from 'lucide-react';
 import { sanitizeFile } from '@/lib/fileSanitizer';
 import {
+  createDicomCanvasRenderer,
   parseDicomImage,
   parseDicomTags,
-  renderDicomToCanvas,
+  revokeObjectUrlSafely,
   WINDOW_PRESETS,
+  type DicomCanvasRenderer,
   type DicomImage,
   type DicomTag,
 } from '@/lib/dicomImage';
@@ -33,7 +35,15 @@ export default function DicomViewerModal({
   title = 'DICOM Study Viewer',
 }: DicomViewerModalProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const rendererRef = useRef<DicomCanvasRenderer | null>(null);
   const dragRef = useRef<{ x: number; y: number } | null>(null);
+
+  const getRenderer = useCallback((): DicomCanvasRenderer => {
+    if (!rendererRef.current) {
+      rendererRef.current = createDicomCanvasRenderer();
+    }
+    return rendererRef.current;
+  }, []);
 
   const [image, setImage] = useState<DicomImage | null>(null);
   const [tags, setTags] = useState<DicomTag[]>([]);
@@ -65,9 +75,26 @@ export default function DicomViewerModal({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
+  // Release persistent canvas context, pixel buffers, and blob URLs on unmount or modal close (#291)
+  useEffect(() => {
+    if (!isOpen) {
+      rendererRef.current?.dispose();
+      setImage(null);
+      setTags([]);
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
+    return () => {
+      rendererRef.current?.dispose();
+      rendererRef.current = null;
+    };
+  }, []);
+
   useEffect(() => {
     if (!isOpen || (!src && !buffer)) return;
     let cancelled = false;
+    const renderer = getRenderer();
     setError('');
     setImage(null);
     setTags([]);
@@ -79,16 +106,31 @@ export default function DicomViewerModal({
         if (buffer) {
           arrayBuffer = buffer;
         } else if (src) {
+          if (src.startsWith('blob:')) {
+            renderer.trackObjectUrl(src);
+          }
           const res = await fetch(src);
           if (!res.ok) throw new Error(`Failed to fetch DICOM (${res.status})`);
           arrayBuffer = await res.arrayBuffer();
+          // Revoke processed source blob URL once bytes have been decoded into memory
+          if (src.startsWith('blob:')) {
+            renderer.revokeObjectUrl(src);
+          }
         } else {
           return;
         }
 
         const rawFile = new File([arrayBuffer], 'study.dcm');
         const { file } = await sanitizeFile(rawFile);
+        const sanitizedUrl =
+          typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+            ? renderer.createSliceObjectUrl(file)
+            : null;
         const sanitizedBytes = await file.arrayBuffer();
+        if (sanitizedUrl) {
+          renderer.revokeObjectUrl(sanitizedUrl);
+        }
+
         const parsedImage = parseDicomImage(sanitizedBytes);
         const parsedTags = parseDicomTags(sanitizedBytes, { includePatientMetadata: false });
 
@@ -107,18 +149,21 @@ export default function DicomViewerModal({
 
     return () => {
       cancelled = true;
+      if (src?.startsWith('blob:')) {
+        revokeObjectUrlSafely(src);
+      }
     };
-  }, [isOpen, src, buffer]);
+  }, [isOpen, src, buffer, getRenderer]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !image) return;
-    renderDicomToCanvas(canvas, image, frame, {
+    getRenderer().render(canvas, image, frame, {
       center: win.center,
       width: win.width,
       invert,
     });
-  }, [image, frame, win, invert]);
+  }, [image, frame, win, invert, getRenderer]);
 
   if (!isOpen) return null;
 
