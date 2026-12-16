@@ -3,6 +3,16 @@
 import { useMutation, useQueryClient, type QueryKey } from '@tanstack/react-query';
 import { cancelAppointmentWithPenalty, type ApiError } from '@/services/api.service';
 import { traceUserAction } from '@/lib/sentry';
+import {
+  AtomicBatchRollbackError,
+  executeAtomicAppointmentCheckout,
+  freighterSigner,
+  type AtomicBatchSimulationDiagnostic,
+  type AtomicCheckoutResult,
+  type AtomicCheckoutRpcServer,
+  type ExecuteAtomicCheckoutParams,
+  type TransactionSigner,
+} from '@/lib/stellar';
 import type { Appointment } from '@/types';
 
 /** Mutation key shared by every in-flight cancellation, used to coordinate refetches. */
@@ -366,6 +376,68 @@ export function useSaveEncounterNoteMutation(
     mutationFn: (input) => saveEncounterNoteWithConflictCheck(appointmentId, input, options.noteApi),
     onSuccess: (data) => {
       queryClient.setQueryData(['encounter-note', appointmentId], data);
+    },
+  });
+}
+
+/* ─── Multi-Operation Atomic Appointment Checkout Mutation (#198) ─── */
+
+export const ATOMIC_APPOINTMENT_CHECKOUT_MUTATION_KEY = [
+  'appointments',
+  'checkout',
+  'atomic',
+] as const;
+
+export interface AtomicAppointmentCheckoutVariables extends ExecuteAtomicCheckoutParams {
+  sign?: TransactionSigner | undefined;
+  rpcServer?: AtomicCheckoutRpcServer | undefined;
+}
+
+export interface UseAtomicAppointmentCheckoutOptions {
+  onSuccess?: (
+    result: AtomicCheckoutResult,
+    variables: AtomicAppointmentCheckoutVariables,
+  ) => void;
+  onRollback?: (
+    diagnostic: AtomicBatchSimulationDiagnostic,
+    error: AtomicBatchRollbackError,
+    variables: AtomicAppointmentCheckoutVariables,
+  ) => void;
+  onError?: (
+    error: Error,
+    variables: AtomicAppointmentCheckoutVariables,
+  ) => void;
+}
+
+/**
+ * React Query mutation executing the atomic 3-operation appointment checkout
+ * batch (payment + contract invocation + manageData) under a single signature.
+ *
+ * On simulation or submission error, no partial appointment state is committed
+ * and `onRollback` receives the structured rollback diagnostic.
+ */
+export function useAtomicAppointmentCheckoutMutation(
+  options?: UseAtomicAppointmentCheckoutOptions,
+) {
+  const queryClient = useQueryClient();
+
+  return useMutation<AtomicCheckoutResult, Error, AtomicAppointmentCheckoutVariables>({
+    mutationKey: ATOMIC_APPOINTMENT_CHECKOUT_MUTATION_KEY,
+    mutationFn: (variables) => {
+      const { sign = freighterSigner, rpcServer, ...checkoutParams } = variables;
+      return traceUserAction('appointment.atomic_checkout', () =>
+        executeAtomicAppointmentCheckout(checkoutParams, sign, rpcServer),
+      );
+    },
+    onSuccess: (result, variables) => {
+      void queryClient.invalidateQueries({ queryKey: ['appointments'] });
+      options?.onSuccess?.(result, variables);
+    },
+    onError: (error, variables) => {
+      if (error instanceof AtomicBatchRollbackError) {
+        options?.onRollback?.(error.diagnostic, error, variables);
+      }
+      options?.onError?.(error, variables);
     },
   });
 }
