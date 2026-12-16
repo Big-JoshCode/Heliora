@@ -34,7 +34,7 @@ jest.mock('@/lib/fileSanitizer', () => {
       super(`File rejected: ${threats.join('; ')}`);
     }
   }
-  return { UnsafeFileError, sanitizeFile: jest.fn() };
+  return { MAX_ATTACHMENT_SIZE_BYTES: 50 * 1024 * 1024, UnsafeFileError, sanitizeFile: jest.fn() };
 });
 jest.mock('@/services/api.service', () => ({
   createIpfsUploadUrl: jest.fn(async () => 'https://uploads.pinata.cloud/v3/files?signed'),
@@ -121,5 +121,76 @@ describe('MedicalRecordUpload', () => {
     upload(new File([new Uint8Array([0])], 'ct.dcm'));
 
     await waitFor(() => expect(uploadEncryptedRecord).toHaveBeenCalled());
+  });
+
+  it('supports drag-and-drop multi-file upload with individual progress bars (#286)', async () => {
+    const pdf = new File([new Uint8Array([1, 2, 3])], 'lab-report.pdf', { type: 'application/pdf' });
+    const png = new File([new Uint8Array([4, 5, 6])], 'xray.png', { type: 'image/png' });
+
+    sanitizeFile
+      .mockResolvedValueOnce({ file: pdf, format: 'pdf', removed: [] })
+      .mockResolvedValueOnce({ file: png, format: 'png', removed: [] });
+    uploadCiphertextToIpfs
+      .mockResolvedValueOnce('bafkreilocal')
+      .mockResolvedValueOnce('bafkreilocal');
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MedicalRecordUpload patientAddress="GPATIENT" />
+      </QueryClientProvider>,
+    );
+
+    const dropzone = screen.getByTestId('upload-dropzone');
+    fireEvent.dragOver(dropzone);
+    fireEvent.drop(dropzone, { dataTransfer: { files: [pdf, png] } });
+
+    expect(screen.getByRole('progressbar', { name: 'Upload progress for lab-report.pdf' })).toBeInTheDocument();
+    expect(screen.getByRole('progressbar', { name: 'Upload progress for xray.png' })).toBeInTheDocument();
+
+    await waitFor(() => expect(uploadEncryptedRecord).toHaveBeenCalledTimes(2));
+    expect(
+      screen.getByRole('progressbar', { name: 'Upload progress for lab-report.pdf' }),
+    ).toHaveAttribute('aria-valuenow', '100');
+    expect(
+      screen.getByRole('progressbar', { name: 'Upload progress for xray.png' }),
+    ).toHaveAttribute('aria-valuenow', '100');
+  });
+
+  it('enforces the 50 MB per-file size limit (#286)', async () => {
+    const oversized = new File([new Uint8Array([1])], 'huge-scan.pdf', { type: 'application/pdf' });
+    Object.defineProperty(oversized, 'size', { value: 51 * 1024 * 1024 });
+
+    upload(oversized);
+
+    await waitFor(() =>
+      expect(mockToast).toHaveBeenCalledWith(
+        expect.stringContaining('50 MB per-file limit'),
+        'error',
+      ),
+    );
+    expect(sanitizeFile).not.toHaveBeenCalled();
+    expect(uploadEncryptedRecord).not.toHaveBeenCalled();
+  });
+
+  it('cancels an individual in-flight upload when its cancel button is clicked (#286)', async () => {
+    let resolveSanitize!: (value: unknown) => void;
+    sanitizeFile.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSanitize = resolve;
+        }),
+    );
+
+    upload(scan);
+
+    const cancelBtn = await screen.findByRole('button', { name: 'Cancel upload for scan.jpg' });
+    fireEvent.click(cancelBtn);
+
+    expect(screen.getByText(/Upload cancelled/)).toBeInTheDocument();
+
+    // Even if the pending sanitization resolves afterward, the upload must not proceed.
+    resolveSanitize({ file: scan, format: 'jpeg', removed: [] });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(uploadEncryptedRecord).not.toHaveBeenCalled();
   });
 });

@@ -22,6 +22,14 @@ export type SanitizedFormat = 'jpeg' | 'png' | 'pdf' | 'dicom';
 /** Maximum per-file upload size enforced for medical record attachments (50 MB). */
 export const MAX_ATTACHMENT_SIZE_BYTES = 50 * 1024 * 1024;
 
+/** Returns true when a file fits within the per-file medical attachment size limit (default 50 MB). */
+export function validateAttachmentSize(
+  file: Pick<File, 'size'>,
+  maxBytes: number = MAX_ATTACHMENT_SIZE_BYTES,
+): boolean {
+  return file.size <= maxBytes;
+}
+
 export interface SanitizedFile {
   file: File;
   format: SanitizedFormat;
