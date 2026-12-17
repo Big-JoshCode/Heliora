@@ -1,10 +1,19 @@
 'use client';
 
 import { useState, useEffect, useMemo } from 'react';
-import type { MedicalRecord, ClinicalNoteAmendment } from '@/types';
+import type { MedicalRecord } from '@/types';
 import RecordIpfsStatus from './RecordIpfsStatus';
 import DicomViewer from './DicomViewer';
 import { useWalletStore } from '@/store/useWalletStore';
+import {
+  createMemoryKeyProvider,
+  createRecordVersionStore,
+  indexedDbKeyProvider,
+  verifyVersionChain,
+  type AmendableRecordField,
+  type RecordVersionEntry,
+  type RecordVersionStore,
+} from '@/lib/encryptedLocalStore';
 import {
   History,
   GitCommit,
@@ -13,30 +22,25 @@ import {
   Clock,
   User,
   FileText,
-  ExternalLink,
+  Columns2,
+  AlignJustify,
+  Link2,
 } from 'lucide-react';
-
 
 interface Props {
   record: MedicalRecord;
   onClose: () => void;
+  /** Optional encrypted version store override (primarily for tests). */
+  versionStore?: RecordVersionStore;
 }
 
-// Compute SHA-256 in browser
-async function sha256(message: string): Promise<string> {
-  const msgUint8 = new TextEncoder().encode(message);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', msgUint8);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-// Compute unified line/word diff
 interface DiffSegment {
   type: 'added' | 'deleted' | 'unchanged';
   value: string;
 }
 
 function computeDiff(original: string, updated: string): DiffSegment[] {
+  if (!original && !updated) return [];
   if (!original) return [{ type: 'added', value: updated }];
   if (!updated) return [{ type: 'deleted', value: original }];
 
@@ -44,7 +48,6 @@ function computeDiff(original: string, updated: string): DiffSegment[] {
   const updWords = updated.split(/(\s+)/);
   const segments: DiffSegment[] = [];
 
-  // Simple and robust LCS diff for words
   let i = 0;
   let j = 0;
 
@@ -68,103 +71,99 @@ function computeDiff(original: string, updated: string): DiffSegment[] {
   return segments;
 }
 
-export default function RecordDetailDrawer({ record, onClose }: Props) {
+let defaultStoreSingleton: RecordVersionStore | null = null;
+function getDefaultVersionStore(): RecordVersionStore {
+  if (!defaultStoreSingleton) {
+    defaultStoreSingleton = createRecordVersionStore({
+      keyProvider: typeof indexedDB !== 'undefined' ? indexedDbKeyProvider : createMemoryKeyProvider(),
+    });
+  }
+  return defaultStoreSingleton;
+}
+
+export default function RecordDetailDrawer({ record, onClose, versionStore }: Props) {
   const { publicKey } = useWalletStore();
+  const store = useMemo(() => versionStore ?? getDefaultVersionStore(), [versionStore]);
+  const owner = publicKey || record.patientAddress || 'local-patient';
+
   const [activeTab, setActiveTab] = useState<'record' | 'amendments'>('record');
-  const [amendments, setAmendments] = useState<ClinicalNoteAmendment[]>([]);
+  const [diffMode, setDiffMode] = useState<'side-by-side' | 'unified'>('side-by-side');
+  const [versions, setVersions] = useState<RecordVersionEntry[]>([]);
   const [showAmendmentForm, setShowAmendmentForm] = useState(false);
 
   // Form state for creating a new amendment
-  const [amendField, setAmendField] = useState<'notes' | 'diagnosis' | 'prescription' | 'addendum'>('notes');
+  const [amendField, setAmendField] = useState<AmendableRecordField>('notes');
   const [newContent, setNewContent] = useState('');
-  const [justification, setJustification] = useState('');
+  const [rationale, setRationale] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Load existing amendments from storage or seed defaults
   useEffect(() => {
-    const storageKey = `heliora_amendments_${record.id}`;
-    const saved = localStorage.getItem(storageKey);
-    if (saved) {
+    let cancelled = false;
+    void (async () => {
       try {
-        setAmendments(JSON.parse(saved));
+        let history = await store.getHistory(owner, record.id);
+        if (history.length === 0) {
+          const genesis = await store.initializeRecord(owner, record, owner);
+          history = [genesis];
+        }
+        if (!cancelled) {
+          setVersions(history);
+        }
       } catch {
-        setAmendments([]);
+        if (!cancelled) {
+          setVersions([]);
+        }
       }
-    } else {
-      // Seed a realistic initial amendment to demonstrate the diff and ledger anchor immediately
-      const initialParentHash = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
-      const initialAmendmentHash = 'a74581f18e9526786c364c7e63b65287da8b29f9df8268dbd0752549a1d4b689';
-      const sample: ClinicalNoteAmendment = {
-        id: `amend-${record.id}-1`,
-        recordId: record.id,
-        version: 2,
-        parentHash: initialParentHash,
-        amendmentHash: initialAmendmentHash,
-        ledgerTxHash: '3d8a94bb2e684073d8f8efcb63bceca024b4f53580459a93fcf3e0dcfa76c482',
-        amendingDoctorName: record.doctorName || 'Dr. Alex Mercer, MD',
-        amendingDoctorAddress: 'GBCX7...M9QL2',
-        timestamp: new Date(Date.now() - 3600000 * 24).toISOString(),
-        clinicalJustification: 'Histopathology biopsy report received; upgraded clinical staging and clarified follow-up regimen.',
-        amendedField: 'notes',
-        previousContent: record.notes || 'Routine checkup completed. Patient presented with mild fatigue.',
-        newContent: `${record.notes || 'Routine checkup completed. Patient presented with mild fatigue.'} Confirmed stage 1 resolution with clean margins. Recommended follow-up in 3 months.`,
-      };
-      setAmendments([sample]);
-      localStorage.setItem(storageKey, JSON.stringify([sample]));
-    }
-  }, [record.id, record.doctorName, record.notes]);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [owner, record, store]);
 
-  // Current content of the selected field
+  const latestVersion = versions[versions.length - 1];
+  const amendments = useMemo(() => versions.filter((v) => v.version > 1), [versions]);
+  const chainVerification = useMemo(() => verifyVersionChain(versions), [versions]);
+
   const currentFieldValue = useMemo(() => {
-    if (amendField === 'notes') return record.notes || '';
-    if (amendField === 'diagnosis') return record.diagnosis || '';
-    if (amendField === 'prescription') return record.prescription || '';
+    const snap = latestVersion?.snapshot;
+    if (amendField === 'notes') return snap?.notes ?? record.notes ?? '';
+    if (amendField === 'diagnosis') return snap?.diagnosis ?? record.diagnosis ?? '';
+    if (amendField === 'prescription') return snap?.prescription ?? record.prescription ?? '';
     return '';
-  }, [amendField, record]);
+  }, [amendField, latestVersion, record]);
 
   async function handleCreateAmendment(e: React.FormEvent) {
     e.preventDefault();
-    if (!newContent.trim() || !justification.trim()) return;
+    setFormError(null);
+
+    if (!rationale.trim()) {
+      setFormError('Amendment rationale is required before committing a new version.');
+      return;
+    }
+    if (!newContent.trim()) {
+      setFormError('Amended content is required.');
+      return;
+    }
 
     setIsSubmitting(true);
     try {
-      const parentHash =
-        amendments.length > 0
-          ? amendments[amendments.length - 1]!.amendmentHash
-          : await sha256(JSON.stringify(record));
-
-      const now = new Date().toISOString();
-      const amendmentPayload = `${parentHash}:${amendField}:${newContent}:${justification}:${now}`;
-      const amendmentHash = await sha256(amendmentPayload);
-
-      // Deterministic Stellar ledger transaction anchor hash
-      const ledgerTxHash = await sha256(`stellar:ledger:tx:${amendmentHash}`);
-
-      const newAmendment: ClinicalNoteAmendment = {
-        id: `amend-${record.id}-${Date.now()}`,
-        recordId: record.id,
-        version: amendments.length + 2,
-        parentHash,
-        amendmentHash,
-        ledgerTxHash,
-        amendingDoctorName: record.doctorName || 'Attending Physician',
-        amendingDoctorAddress: publicKey || 'GD7...HEL9A',
-        timestamp: now,
-        clinicalJustification: justification.trim(),
+      await store.appendAmendment(owner, record, {
         amendedField: amendField,
-        previousContent: currentFieldValue,
-        newContent: newContent.trim(),
-      };
+        newValue: newContent.trim(),
+        rationale: rationale.trim(),
+        author: record.doctorName || 'Attending Physician',
+        authorAddress: owner,
+      });
 
-      const updated = [...amendments, newAmendment];
-      setAmendments(updated);
-      localStorage.setItem(`heliora_amendments_${record.id}`, JSON.stringify(updated));
-
-      // Reset form
+      const updatedHistory = await store.getHistory(owner, record.id);
+      setVersions(updatedHistory);
       setNewContent('');
-      setJustification('');
+      setRationale('');
       setShowAmendmentForm(false);
       setActiveTab('amendments');
+    } catch (err: unknown) {
+      setFormError(err instanceof Error ? err.message : 'Failed to save amendment.');
     } finally {
       setIsSubmitting(false);
     }
@@ -179,20 +178,28 @@ export default function RecordDetailDrawer({ record, onClose }: Props) {
       aria-labelledby="record-detail-title"
     >
       <div
-        className="h-full w-full max-w-xl bg-white shadow-2xl overflow-y-auto flex flex-col"
+        className="h-full w-full max-w-2xl bg-white shadow-2xl overflow-y-auto flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="p-6 border-b border-slate-200 flex justify-between items-center bg-slate-50/50">
           <div>
-            <h2 id="record-detail-title" className="text-lg font-bold text-slate-900">
-              Record Details
-            </h2>
+            <div className="flex items-center gap-2">
+              <h2 id="record-detail-title" className="text-lg font-bold text-slate-900">
+                Record Details
+              </h2>
+              {latestVersion && (
+                <span className="rounded-full bg-slate-900 px-2 py-0.5 font-mono text-[11px] font-bold text-white">
+                  v{latestVersion.version}
+                </span>
+              )}
+            </div>
             <p className="text-xs text-slate-500">
               Clinical Medical Record · Record ID: {record.id}
             </p>
           </div>
           <button
+            type="button"
             onClick={onClose}
             aria-label="Close record details"
             className="text-slate-400 hover:text-slate-700 text-2xl leading-none px-2 py-1 rounded"
@@ -204,6 +211,7 @@ export default function RecordDetailDrawer({ record, onClose }: Props) {
         {/* Tab Switcher */}
         <div className="flex border-b border-slate-200 px-6 bg-white">
           <button
+            type="button"
             onClick={() => setActiveTab('record')}
             className={`py-3 text-xs font-semibold border-b-2 flex items-center gap-1.5 transition-colors mr-6 ${
               activeTab === 'record'
@@ -212,9 +220,10 @@ export default function RecordDetailDrawer({ record, onClose }: Props) {
             }`}
           >
             <FileText className="w-3.5 h-3.5" />
-            Original Record (Intact)
+            Original Record (v1)
           </button>
           <button
+            type="button"
             onClick={() => setActiveTab('amendments')}
             className={`py-3 text-xs font-semibold border-b-2 flex items-center gap-1.5 transition-colors ${
               activeTab === 'amendments'
@@ -223,7 +232,7 @@ export default function RecordDetailDrawer({ record, onClose }: Props) {
             }`}
           >
             <History className="w-3.5 h-3.5" />
-            Amendment History & Diffs ({amendments.length})
+            Version History &amp; Amendments ({versions.length})
           </button>
         </div>
 
@@ -236,7 +245,7 @@ export default function RecordDetailDrawer({ record, onClose }: Props) {
                   Preserved Original Clinical Record (Version 1)
                 </span>
                 <span className="text-2xs font-mono bg-white px-2 py-0.5 rounded border border-green/30">
-                  Immutable
+                  {chainVerification.valid ? 'Chain Verified' : 'Chain Warning'}
                 </span>
               </div>
 
@@ -273,12 +282,14 @@ export default function RecordDetailDrawer({ record, onClose }: Props) {
                     </dd>
                   </div>
                 )}
-              <RecordIpfsStatus recordId={record.id} />
+                <RecordIpfsStatus recordId={record.id} />
               </dl>
 
               {record.dicomUrl && (
                 <section className="mt-4">
-                  <h3 className="mb-2 text-xs font-semibold text-slate-700">Medical Imaging (DICOM)</h3>
+                  <h3 className="mb-2 text-xs font-semibold text-slate-700">
+                    Medical Imaging (DICOM)
+                  </h3>
                   <DicomViewer src={record.dicomUrl} />
                 </section>
               )}
@@ -288,6 +299,7 @@ export default function RecordDetailDrawer({ record, onClose }: Props) {
                   type="button"
                   onClick={() => {
                     setNewContent(currentFieldValue);
+                    setFormError(null);
                     setShowAmendmentForm(true);
                   }}
                   className="w-full rounded-lg border-2 border-dashed border-slate-300 py-3 text-xs font-semibold text-slate-700 hover:border-green hover:bg-green/5 transition-colors flex items-center justify-center gap-2"
@@ -298,129 +310,223 @@ export default function RecordDetailDrawer({ record, onClose }: Props) {
               </div>
             </div>
           ) : (
-            <div className="space-y-6">
-              <div className="flex items-center justify-between">
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-sm font-bold text-slate-900">Differential Version History</h3>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Monotonic Version Chain &amp; Amendment History
+                  </h3>
                   <p className="text-2xs text-slate-500">
-                    Every amendment preserves parent record integrity anchored via cryptographic hashes to Stellar
+                    Every version links via a cryptographic Parent CID pointer with mandatory
+                    rationale
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setShowAmendmentForm(true)}
-                  className="rounded-md bg-green px-3 py-1.5 text-xs font-semibold text-[#030D09] hover:bg-green-600 flex items-center gap-1.5 transition-colors"
-                >
-                  <PlusCircle className="w-3.5 h-3.5" />
-                  + Amendment
-                </button>
+                <div className="flex items-center gap-2">
+                  <div
+                    role="group"
+                    aria-label="Diff view mode"
+                    className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setDiffMode('side-by-side')}
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium ${
+                        diffMode === 'side-by-side'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      <Columns2 className="h-3 w-3" />
+                      Side-by-Side
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDiffMode('unified')}
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium ${
+                        diffMode === 'unified'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      <AlignJustify className="h-3 w-3" />
+                      Unified
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewContent(currentFieldValue);
+                      setFormError(null);
+                      setShowAmendmentForm(true);
+                    }}
+                    className="rounded-md bg-green px-3 py-1.5 text-xs font-semibold text-[#030D09] hover:bg-green-600 flex items-center gap-1.5 transition-colors"
+                  >
+                    <PlusCircle className="w-3.5 h-3.5" />
+                    New Amendment
+                  </button>
+                </div>
               </div>
 
-              {/* Chronological list of amendments with differential highlights */}
+              {amendments.length === 0 && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs text-slate-600">
+                  No amendments recorded yet. Version 1 (genesis CID:{' '}
+                  <code className="font-mono">{versions[0]?.cid ?? 'pending'}</code>) is intact.
+                </div>
+              )}
+
+              {/* Chronological version chain */}
               <div className="space-y-4">
-                {amendments.map((amend) => {
-                  const diffSegments = computeDiff(amend.previousContent, amend.newContent);
+                {versions.map((entry) => {
+                  const isGenesis = entry.version === 1;
+                  const diffSegments = isGenesis
+                    ? []
+                    : computeDiff(entry.previousValue ?? '', entry.amendedValue ?? '');
 
                   return (
                     <div
-                      key={amend.id}
-                      className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm space-y-3 relative overflow-hidden"
+                      key={entry.cid}
+                      className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm space-y-3"
                     >
                       <div className="flex items-center justify-between border-b border-slate-100 pb-2">
                         <div className="flex items-center gap-2">
                           <span className="px-2 py-0.5 rounded-full bg-slate-900 text-white font-mono text-2xs font-bold">
-                            Version {amend.version}
+                            Version {entry.version}
                           </span>
                           <span className="text-xs font-semibold text-slate-800 capitalize">
-                            Amendment to {amend.amendedField}
+                            {isGenesis
+                              ? 'Genesis Record'
+                              : `Amendment to ${entry.amendedField ?? 'notes'}`}
                           </span>
                         </div>
                         <div className="flex items-center gap-1 text-2xs text-slate-500">
                           <Clock className="w-3 h-3 text-slate-400" />
-                          {new Date(amend.timestamp).toLocaleString()}
+                          {new Date(entry.timestamp).toLocaleString()}
                         </div>
                       </div>
 
-                      {/* Amending Physician & Justification Banner */}
+                      {/* Author & Amendment Rationale */}
                       <div className="rounded-lg bg-amber-50/70 border border-amber-200 p-3 space-y-1.5 text-xs">
                         <div className="flex items-center justify-between text-amber-900 font-semibold text-2xs">
                           <span className="flex items-center gap-1">
                             <User className="w-3 h-3 text-amber-700" />
-                            Amending Physician: {amend.amendingDoctorName} ({amend.amendingDoctorAddress.slice(0, 10)}…)
+                            {entry.author} ({entry.authorAddress.slice(0, 10)}…)
                           </span>
                           <span className="bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded text-3xs uppercase font-extrabold">
-                            Clinical Justification
+                            Amendment Rationale
                           </span>
                         </div>
                         <p className="text-slate-800 italic text-xs leading-normal">
-                          &ldquo;{amend.clinicalJustification}&rdquo;
+                          &ldquo;{entry.rationale}&rdquo;
                         </p>
                       </div>
 
-                      {/* Differential Highlighting Grid */}
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-2xs font-semibold text-slate-500">
-                          <span>Differential Tracking (Additions / Deletions)</span>
-                          <div className="flex items-center gap-2 text-3xs">
-                            <span className="flex items-center gap-1 text-green-700">
-                              <span className="w-2 h-2 rounded-full bg-green-500 inline-block" /> +Addition
-                            </span>
-                            <span className="flex items-center gap-1 text-red-600">
-                              <span className="w-2 h-2 rounded-full bg-red-400 inline-block" /> -Deletion
-                            </span>
+                      {/* Side-by-Side or Unified Diff for Amendments */}
+                      {!isGenesis && (
+                        <div className="space-y-1.5">
+                          <div className="text-2xs font-semibold text-slate-500">
+                            {diffMode === 'side-by-side'
+                              ? `Side-by-Side Diff (v${entry.version - 1} vs v${entry.version})`
+                              : `Unified Diff (v${entry.version - 1} → v${entry.version})`}
                           </div>
-                        </div>
 
-                        <div className="rounded-lg border border-slate-200 bg-slate-50/50 p-3 text-xs leading-relaxed font-mono">
-                          {diffSegments.map((seg, sIdx) => {
-                            if (seg.type === 'added') {
-                              return (
-                                <span
-                                  key={sIdx}
-                                  className="bg-green-100 text-green-900 font-semibold px-0.5 rounded border-b border-green-400"
-                                >
-                                  {seg.value}
-                                </span>
-                              );
-                            }
-                            if (seg.type === 'deleted') {
-                              return (
-                                <span
-                                  key={sIdx}
-                                  className="bg-red-100 text-red-700 line-through opacity-75 px-0.5 rounded mx-0.5"
-                                >
-                                  {seg.value}
-                                </span>
-                              );
-                            }
-                            return <span key={sIdx}>{seg.value}</span>;
-                          })}
-                        </div>
-                      </div>
+                          {diffMode === 'side-by-side' ? (
+                            <div
+                              data-testid={`side-by-side-diff-v${entry.version}`}
+                              className="grid grid-cols-1 gap-2 sm:grid-cols-2"
+                            >
+                              <div className="rounded-lg border border-red-200 bg-red-50/40 p-3 text-xs font-mono leading-relaxed">
+                                <div className="mb-1 text-[10px] font-bold uppercase tracking-wide text-red-700">
+                                  Past Value (v{entry.version - 1})
+                                </div>
+                                <div className="whitespace-pre-wrap text-slate-800">
+                                  {diffSegments
+                                    .filter((seg) => seg.type !== 'added')
+                                    .map((seg, idx) =>
+                                      seg.type === 'deleted' ? (
+                                        <span
+                                          key={idx}
+                                          className="rounded bg-red-100 px-0.5 text-red-800 line-through"
+                                        >
+                                          {seg.value}
+                                        </span>
+                                      ) : (
+                                        <span key={idx}>{seg.value}</span>
+                                      ),
+                                    )}
+                                </div>
+                              </div>
 
-                      {/* Cryptographic Hashes & Stellar Ledger Anchor */}
+                              <div className="rounded-lg border border-green-200 bg-green-50/40 p-3 text-xs font-mono leading-relaxed">
+                                <div className="mb-1 text-[10px] font-bold uppercase tracking-wide text-green-700">
+                                  Amended Value (v{entry.version})
+                                </div>
+                                <div className="whitespace-pre-wrap text-slate-900">
+                                  {diffSegments
+                                    .filter((seg) => seg.type !== 'deleted')
+                                    .map((seg, idx) =>
+                                      seg.type === 'added' ? (
+                                        <span
+                                          key={idx}
+                                          className="rounded bg-green-100 px-0.5 font-semibold text-green-900"
+                                        >
+                                          {seg.value}
+                                        </span>
+                                      ) : (
+                                        <span key={idx}>{seg.value}</span>
+                                      ),
+                                    )}
+                                </div>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="rounded-lg border border-slate-200 bg-slate-50/50 p-3 text-xs leading-relaxed font-mono">
+                              {diffSegments.map((seg, sIdx) => {
+                                if (seg.type === 'added') {
+                                  return (
+                                    <span
+                                      key={sIdx}
+                                      className="bg-green-100 text-green-900 font-semibold px-0.5 rounded border-b border-green-400"
+                                    >
+                                      {seg.value}
+                                    </span>
+                                  );
+                                }
+                                if (seg.type === 'deleted') {
+                                  return (
+                                    <span
+                                      key={sIdx}
+                                      className="bg-red-100 text-red-700 line-through opacity-75 px-0.5 rounded mx-0.5"
+                                    >
+                                      {seg.value}
+                                    </span>
+                                  );
+                                }
+                                return <span key={sIdx}>{seg.value}</span>;
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* CID Pointer Metadata */}
                       <div className="rounded-lg bg-slate-900 text-slate-200 p-2.5 space-y-1 text-2xs font-mono">
                         <div className="flex items-center justify-between text-slate-400 border-b border-slate-800 pb-1">
                           <span className="flex items-center gap-1 text-green">
-                            <ShieldCheck className="w-3 h-3 text-green" />
-                            Stellar Ledger Anchor Hash
+                            <Link2 className="w-3 h-3 text-green" />
+                            Content-Addressed Version Link
                           </span>
-                          <span className="text-3xs text-slate-500">Parent-Child Cryptographic Link</span>
+                          <span className="text-3xs text-slate-500">v{entry.version}</span>
                         </div>
                         <div className="flex justify-between items-center pt-0.5">
-                          <span className="text-slate-400">Parent Hash:</span>
-                          <span className="text-slate-300 truncate max-w-[260px]">{amend.parentHash}</span>
+                          <span className="text-slate-400">Parent CID:</span>
+                          <span className="text-slate-300 truncate max-w-[300px]">
+                            {entry.parentCid ?? 'genesis (null)'}
+                          </span>
                         </div>
                         <div className="flex justify-between items-center">
-                          <span className="text-slate-400">Amendment Hash:</span>
-                          <span className="text-green truncate max-w-[260px]">{amend.amendmentHash}</span>
-                        </div>
-                        <div className="flex justify-between items-center pt-0.5 border-t border-slate-800">
-                          <span className="text-slate-400">Stellar Tx Hash:</span>
-                          <span className="text-blue-400 truncate max-w-[260px] flex items-center gap-1">
-                            {amend.ledgerTxHash.slice(0, 20)}…
-                            <ExternalLink className="w-2.5 h-2.5 inline" />
-                          </span>
+                          <span className="text-slate-400">Version CID:</span>
+                          <span className="text-green truncate max-w-[300px]">{entry.cid}</span>
                         </div>
                       </div>
                     </div>
@@ -430,13 +536,13 @@ export default function RecordDetailDrawer({ record, onClose }: Props) {
             </div>
           )}
 
-          {/* Add Amendment Modal / Inline Form */}
+          {/* Add Amendment Inline Form */}
           {showAmendmentForm && (
             <div className="rounded-xl border border-slate-300 bg-slate-50 p-4 space-y-3">
               <div className="flex items-center justify-between">
                 <h4 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
                   <GitCommit className="w-4 h-4 text-green" />
-                  Issue New Amendment / Addendum
+                  Issue New Amendment (v{(latestVersion?.version ?? 1) + 1})
                 </h4>
                 <button
                   type="button"
@@ -447,17 +553,35 @@ export default function RecordDetailDrawer({ record, onClose }: Props) {
                 </button>
               </div>
 
-              <form onSubmit={handleCreateAmendment} className="space-y-3">
+              {formError && (
+                <div
+                  role="alert"
+                  className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+                >
+                  {formError}
+                </div>
+              )}
+
+              <form onSubmit={(e) => void handleCreateAmendment(e)} noValidate className="space-y-3">
                 <div>
-                  <label className="block text-2xs font-bold text-slate-600 mb-1">Target Field</label>
+                  <label
+                    htmlFor="amend-target-field"
+                    className="block text-2xs font-bold text-slate-600 mb-1"
+                  >
+                    Target Field
+                  </label>
                   <select
+                    id="amend-target-field"
                     value={amendField}
                     onChange={(e) => {
-                      const val = e.target.value as any;
+                      const val = e.target.value as AmendableRecordField;
                       setAmendField(val);
-                      if (val === 'notes') setNewContent(record.notes || '');
-                      if (val === 'diagnosis') setNewContent(record.diagnosis || '');
-                      if (val === 'prescription') setNewContent(record.prescription || '');
+                      const snap = latestVersion?.snapshot;
+                      if (val === 'notes') setNewContent(snap?.notes ?? record.notes ?? '');
+                      if (val === 'diagnosis')
+                        setNewContent(snap?.diagnosis ?? record.diagnosis ?? '');
+                      if (val === 'prescription')
+                        setNewContent(snap?.prescription ?? record.prescription ?? '');
                       if (val === 'addendum') setNewContent('');
                     }}
                     className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-800"
@@ -470,24 +594,35 @@ export default function RecordDetailDrawer({ record, onClose }: Props) {
                 </div>
 
                 <div>
-                  <label className="block text-2xs font-bold text-slate-600 mb-1">
-                    Clinical Justification (Required) *
+                  <label
+                    htmlFor="amend-rationale-input"
+                    className="block text-2xs font-bold text-slate-600 mb-1"
+                  >
+                    Amendment Rationale (Required) *
                   </label>
                   <textarea
+                    id="amend-rationale-input"
                     required
                     rows={2}
-                    value={justification}
-                    onChange={(e) => setJustification(e.target.value)}
-                    placeholder="Specify clinical justification (e.g. lab biopsy updates, amended dosage, corrected symptoms)…"
+                    value={rationale}
+                    onChange={(e) => {
+                      setRationale(e.target.value);
+                      if (formError) setFormError(null);
+                    }}
+                    placeholder="Explain clinical rationale for this amendment (e.g. updated lab staging, dosage correction)…"
                     className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:outline-none focus:ring-1 focus:ring-green"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-2xs font-bold text-slate-600 mb-1">
-                    Amended Content (Differential Target) *
+                  <label
+                    htmlFor="amend-content-input"
+                    className="block text-2xs font-bold text-slate-600 mb-1"
+                  >
+                    Amended Value *
                   </label>
                   <textarea
+                    id="amend-content-input"
                     required
                     rows={3}
                     value={newContent}
@@ -507,10 +642,10 @@ export default function RecordDetailDrawer({ record, onClose }: Props) {
                   </button>
                   <button
                     type="submit"
-                    disabled={isSubmitting || !newContent.trim() || !justification.trim()}
+                    disabled={isSubmitting}
                     className="flex-1 rounded-md bg-green py-1.5 text-xs font-bold text-[#030D09] hover:bg-green-600 disabled:opacity-50"
                   >
-                    {isSubmitting ? 'Anchoring…' : 'Anchor Amendment to Ledger'}
+                    {isSubmitting ? 'Saving Version…' : 'Commit Amended Version'}
                   </button>
                 </div>
               </form>
@@ -521,4 +656,3 @@ export default function RecordDetailDrawer({ record, onClose }: Props) {
     </div>
   );
 }
-

@@ -295,6 +295,31 @@ export const WINDOW_PRESETS = {
   Bone: { center: 400, width: 1800 },
 } as const;
 
+/**
+ * Writes windowed 8-bit RGBA grayscale pixels directly into a pre-allocated target buffer.
+ * Avoids per-frame typed-array allocations during rapid slice scrolling (#291).
+ */
+export function applyWindowInto(
+  slice: Float32Array,
+  center: number,
+  width: number,
+  target: Uint8ClampedArray,
+  invert = false,
+): void {
+  const lo = center - width / 2;
+  const w = Math.max(width, 1);
+  const len = Math.min(slice.length, Math.floor(target.length / 4));
+  for (let i = 0; i < len; i++) {
+    const clamped = Math.max(0, Math.min(255, Math.round((((slice[i] ?? 0) - lo) / w) * 255)));
+    const g = invert ? 255 - clamped : clamped;
+    const base = i * 4;
+    target[base] = g;
+    target[base + 1] = g;
+    target[base + 2] = g;
+    target[base + 3] = 255;
+  }
+}
+
 /** Maps Hounsfield values to 8-bit RGBA grayscale for the given window. */
 export function applyWindow(
   slice: Float32Array,
@@ -303,15 +328,157 @@ export function applyWindow(
   invert = false,
 ): Uint8ClampedArray<ArrayBuffer> {
   const out = new Uint8ClampedArray(slice.length * 4);
-  const lo = center - width / 2;
-  const w = Math.max(width, 1);
-  for (let i = 0; i < slice.length; i++) {
-    const clamped = Math.max(0, Math.min(255, Math.round((((slice[i] ?? 0) - lo) / w) * 255)));
-    const g = invert ? 255 - clamped : clamped;
-    out[i * 4] = out[i * 4 + 1] = out[i * 4 + 2] = g;
-    out[i * 4 + 3] = 255;
-  }
+  applyWindowInto(slice, center, width, out, invert);
   return out;
+}
+
+/** Safely revokes a `blob:` Object URL if present. */
+export function revokeObjectUrlSafely(url: string | null | undefined): void {
+  if (!url || !url.startsWith('blob:')) return;
+  if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    URL.revokeObjectURL(url);
+  }
+}
+
+export interface DicomRenderOptions {
+  center: number;
+  width: number;
+  invert?: boolean;
+}
+
+/**
+ * Persistent HTML5 Canvas renderer for multi-slice DICOM series (#291).
+ *
+ * - Acquires a single persistent CanvasRenderingContext2D per canvas element
+ * - Reuses a single ImageData pixel buffer across slice navigations (flat heap profile)
+ * - Tracks and revokes all created `blob:` Object URLs on replacement and on `dispose()`
+ */
+export class DicomCanvasRenderer {
+  private canvas: HTMLCanvasElement | null = null;
+  private ctx: CanvasRenderingContext2D | null = null;
+  private imageData: ImageData | null = null;
+  private allocatedCols = 0;
+  private allocatedRows = 0;
+  private activeObjectUrls = new Set<string>();
+  private currentSliceBlobUrl: string | null = null;
+
+  /** Attaches to a canvas element, reusing the existing 2D context if already attached. */
+  attach(canvas: HTMLCanvasElement): CanvasRenderingContext2D | null {
+    if (this.canvas === canvas && this.ctx) {
+      return this.ctx;
+    }
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.imageData = null;
+    this.allocatedCols = 0;
+    this.allocatedRows = 0;
+    return this.ctx;
+  }
+
+  /** Renders a slice into the persistent canvas context, reusing the ImageData buffer. */
+  render(
+    canvas: HTMLCanvasElement,
+    image: DicomImage,
+    frame: number,
+    options: DicomRenderOptions,
+  ): boolean {
+    const ctx = this.attach(canvas);
+    const slice = image.slices[frame];
+    if (!ctx || !slice) return false;
+
+    if (canvas.width !== image.columns) canvas.width = image.columns;
+    if (canvas.height !== image.rows) canvas.height = image.rows;
+
+    if (
+      !this.imageData ||
+      this.allocatedCols !== image.columns ||
+      this.allocatedRows !== image.rows
+    ) {
+      this.imageData =
+        typeof ctx.createImageData === 'function'
+          ? ctx.createImageData(image.columns, image.rows)
+          : new ImageData(image.columns, image.rows);
+      this.allocatedCols = image.columns;
+      this.allocatedRows = image.rows;
+    }
+
+    applyWindowInto(
+      slice,
+      options.center,
+      options.width,
+      this.imageData.data,
+      options.invert ?? false,
+    );
+    ctx.putImageData(this.imageData, 0, 0);
+
+    // Revoke any previous processed slice blob URL once a new slice is rendered
+    if (this.currentSliceBlobUrl) {
+      this.revokeObjectUrl(this.currentSliceBlobUrl);
+      this.currentSliceBlobUrl = null;
+    }
+
+    return true;
+  }
+
+  /** Registers an externally created `blob:` URL so it is guaranteed to be revoked on cleanup. */
+  trackObjectUrl(url: string): string {
+    if (url.startsWith('blob:')) {
+      this.activeObjectUrls.add(url);
+    }
+    return url;
+  }
+
+  /** Creates a tracked `blob:` URL from a Blob and revokes the previous slice blob URL if replaced. */
+  createSliceObjectUrl(blob: Blob): string {
+    if (this.currentSliceBlobUrl) {
+      this.revokeObjectUrl(this.currentSliceBlobUrl);
+    }
+    const url = URL.createObjectURL(blob);
+    this.activeObjectUrls.add(url);
+    this.currentSliceBlobUrl = url;
+    return url;
+  }
+
+  /** Revokes a specific tracked object URL immediately. */
+  revokeObjectUrl(url: string): void {
+    revokeObjectUrlSafely(url);
+    this.activeObjectUrls.delete(url);
+    if (this.currentSliceBlobUrl === url) {
+      this.currentSliceBlobUrl = null;
+    }
+  }
+
+  /** Returns the number of currently unrevoked blob URLs managed by this renderer. */
+  get activeObjectUrlCount(): number {
+    return this.activeObjectUrls.size;
+  }
+
+  /** Clears canvas backing store, drops pixel buffers, and revokes every tracked object URL. */
+  dispose(): void {
+    for (const url of this.activeObjectUrls) {
+      revokeObjectUrlSafely(url);
+    }
+    this.activeObjectUrls.clear();
+    this.currentSliceBlobUrl = null;
+
+    if (this.ctx && this.canvas) {
+      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    }
+    if (this.canvas) {
+      this.canvas.width = 0;
+      this.canvas.height = 0;
+    }
+
+    this.imageData = null;
+    this.allocatedCols = 0;
+    this.allocatedRows = 0;
+    this.ctx = null;
+    this.canvas = null;
+  }
+}
+
+export function createDicomCanvasRenderer(): DicomCanvasRenderer {
+  return new DicomCanvasRenderer();
 }
 
 /** Renders a single DICOM frame onto an HTMLCanvasElement with window/level and invert support. */
@@ -319,7 +486,7 @@ export function renderDicomToCanvas(
   canvas: HTMLCanvasElement,
   image: DicomImage,
   frame: number,
-  options: { center: number; width: number; invert?: boolean },
+  options: DicomRenderOptions,
 ): boolean {
   const ctx = canvas.getContext('2d');
   const slice = image.slices[frame];
