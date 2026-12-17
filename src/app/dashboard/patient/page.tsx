@@ -4,6 +4,7 @@ export const dynamic = 'force-dynamic';
 
 import { useMemo } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { useInfiniteQuery } from '@tanstack/react-query';
 import { fetchRecordsPaginated } from '@/services/api.service';
 import { useWalletStore } from '@/store/useWalletStore';
@@ -41,6 +42,10 @@ import { EmptyRecordState } from '@/components/records/EmptyRecordState';
 import RecoveryBackupWizard from '@/components/recovery/RecoveryBackupWizard';
 import ClinicalTrialEnrollment from '@/components/trials/ClinicalTrialEnrollment';
 import AccessAuditTimeline from '@/components/records/AccessAuditTimeline';
+import MedicalTimeline, {
+  inferTimelineCategory,
+  type MedicalTimelineEvent,
+} from '@/components/patient/MedicalTimeline';
 
 /* ─── Sparkline ─────────────────────────────────────────────────── */
 function Sparkline({ values, color }: { values: number[]; color: string }) {
@@ -240,6 +245,7 @@ const typeColor: Record<string, string> = {
 };
 
 export default function PatientDashboard() {
+  const router = useRouter();
   const { publicKey } = useWalletStore();
 
   const {
@@ -277,6 +283,28 @@ export default function PatientDashboard() {
     : fallbackRecords;
 
   const totalRecords = recordsData?.pages[0]?.total ?? records.length;
+
+  const timelineEvents = useMemo<MedicalTimelineEvent[]>(() => {
+    if (recordsData) {
+      return search.results.map((r) => ({
+        id: r.id,
+        title: r.diagnosis,
+        provider: r.doctorName,
+        date: r.date,
+        category: inferTimelineCategory(r),
+        summary: r.notes ?? r.prescription,
+        status: 'verified' as const,
+      }));
+    }
+    return fallbackRecords.map((r) => ({
+      id: r.id,
+      title: r.type,
+      provider: r.doctor,
+      date: r.date,
+      category: inferTimelineCategory({ type: r.type }),
+      status: r.status === 'verified' ? ('verified' as const) : ('pending' as const),
+    }));
+  }, [recordsData, search.results]);
 
   return (
     <div>
@@ -382,7 +410,11 @@ export default function PatientDashboard() {
           {recordsLoading ? (
             <DashboardSkeleton rows={4} />
           ) : records.length === 0 ? (
-            <EmptyRecordState />
+            <EmptyRecordState
+              onBookAppointment={() => router.push('/dashboard/patient/appointments')}
+              onUploadRecords={() => router.push('/dashboard/patient/records?action=upload')}
+              onConnectEhr={() => router.push('/dashboard/patient/records?action=ehr')}
+            />
           ) : (
             <table className="data-table w-full">
               <thead>
@@ -567,6 +599,13 @@ export default function PatientDashboard() {
           </div>
         </div>
       </div>
+
+      {/* ── Interactive medical timeline (#285) ──────────────────── */}
+      {!recordsLoading && timelineEvents.length > 0 && (
+        <div className="mb-6">
+          <MedicalTimeline events={timelineEvents} />
+        </div>
+      )}
 
       {/* ── Emergency recovery backup ─────────────────────────────── */}
       {publicKey && (

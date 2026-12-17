@@ -15,9 +15,20 @@
  * reject the file with {@link UnsafeFileError}.
  */
 
-import { PDFArray, PDFDict, PDFDocument, PDFName, PDFStream, type PDFObject } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFStream, PDFString, type PDFObject } from 'pdf-lib';
 
 export type SanitizedFormat = 'jpeg' | 'png' | 'pdf' | 'dicom';
+
+/** Maximum per-file upload size enforced for medical record attachments (50 MB). */
+export const MAX_ATTACHMENT_SIZE_BYTES = 50 * 1024 * 1024;
+
+/** Returns true when a file fits within the per-file medical attachment size limit (default 50 MB). */
+export function validateAttachmentSize(
+  file: Pick<File, 'size'>,
+  maxBytes: number = MAX_ATTACHMENT_SIZE_BYTES,
+): boolean {
+  return file.size <= maxBytes;
+}
 
 export interface SanitizedFile {
   file: File;
@@ -43,8 +54,15 @@ class Report {
   }
 }
 
-const ascii = (b: Uint8Array, start: number, length: number) =>
-  String.fromCharCode(...b.subarray(start, start + length));
+const ascii = (b: Uint8Array, start: number, length: number): string => {
+  const end = Math.min(b.length, start + length);
+  if (start >= end) return '';
+  let out = '';
+  for (let i = start; i < end; i += 4096) {
+    out += String.fromCharCode(...b.subarray(i, Math.min(end, i + 4096)));
+  }
+  return out;
+};
 
 /* ── Executable payload signatures ───────────────────────────────────── */
 
@@ -55,7 +73,8 @@ const EXECUTABLE_SIGNATURES: [string, number[]][] = [
   ['ZIP/JAR/Office archive', [0x50, 0x4b, 0x03, 0x04]],
   ['shell script', [0x23, 0x21]],
 ];
-const SCRIPT_MARKERS = /<script|<\?php|<html|<svg/i;
+const SCRIPT_MARKERS =
+  /<script\b|<\?php\b|<html\b|<!doctype\s+html|<svg\b|<iframe\b|<foreignobject\b|javascript:|vbscript:|\bon(?:load|error|click|mouseover)\s*=/i;
 
 /** Names the executable or script payload starting at the first non-padding byte, if any. */
 function executablePayload(bytes: Uint8Array): string | null {
@@ -66,10 +85,17 @@ function executablePayload(bytes: Uint8Array): string | null {
   )
     i++;
   const rest = bytes.subarray(i);
+  if (rest.length === 0) return null;
   for (const [name, sig] of EXECUTABLE_SIGNATURES) {
-    if (sig.every((v, k) => rest[k] === v)) return name;
+    if (rest.length >= sig.length && sig.every((v, k) => rest[k] === v)) return name;
   }
-  return SCRIPT_MARKERS.test(ascii(rest, 0, Math.min(rest.length, 512))) ? 'embedded script' : null;
+  return SCRIPT_MARKERS.test(ascii(rest, 0, Math.min(rest.length, 4096))) ? 'embedded script' : null;
+}
+
+/** Detects embedded script/HTML/SVG injection payloads inside metadata segments or text chunks. */
+function containsScriptInjection(bytes: Uint8Array): boolean {
+  if (bytes.length === 0) return false;
+  return SCRIPT_MARKERS.test(ascii(bytes, 0, Math.min(bytes.length, 65536)));
 }
 
 /* ── JPEG ─────────────────────────────────────────────────────────── */
@@ -125,15 +151,34 @@ function scrubExif(tiff: Uint8Array, report: Report): boolean {
     return Array.from({ length: count }, (_, k) => ifd + 2 + k * 12);
   };
 
-  const ifd0 = entries(u32(4));
+  const ifd0Offset = u32(4);
+  const ifd0 = entries(ifd0Offset);
   if (!ifd0) return false;
   const scanned = [...ifd0];
-  let gpsIfd: number | null = null;
-  for (const e of ifd0) {
-    if (u16(e) === GPS_IFD_POINTER) gpsIfd = u32(e + 8);
+  const gpsIfds: number[] = [];
+  const gpsPointerEntries: number[] = [];
+
+  // Also scan IFD1 (thumbnail IFD) if a valid next-IFD offset is present.
+  const nextIfdOffset = u32(ifd0Offset + 2 + ifd0.length * 12);
+  if (nextIfdOffset > 0 && nextIfdOffset + 2 <= tiff.length) {
+    const ifd1 = entries(nextIfdOffset);
+    if (ifd1) scanned.push(...ifd1);
+  }
+
+  for (const e of [...scanned]) {
+    if (u16(e) === GPS_IFD_POINTER) {
+      gpsIfds.push(u32(e + 8));
+      gpsPointerEntries.push(e);
+    }
     if (u16(e) === EXIF_IFD_POINTER) {
       const exif = entries(u32(e + 8));
       if (!exif) return false;
+      for (const ex of exif) {
+        if (u16(ex) === GPS_IFD_POINTER) {
+          gpsIfds.push(u32(ex + 8));
+          gpsPointerEntries.push(ex);
+        }
+      }
       scanned.push(...exif);
     }
   }
@@ -147,7 +192,7 @@ function scrubExif(tiff: Uint8Array, report: Report): boolean {
     report.removed.add(label);
   }
 
-  if (gpsIfd !== null) {
+  for (const gpsIfd of gpsIfds) {
     const gps = entries(gpsIfd);
     if (!gps) return false;
     for (const e of gps) {
@@ -157,6 +202,9 @@ function scrubExif(tiff: Uint8Array, report: Report): boolean {
     }
     tiff.fill(0, gpsIfd, gpsIfd + 2 + gps.length * 12 + 4);
     report.removed.add('GPS location');
+  }
+  for (const ptrEntry of gpsPointerEntries) {
+    tiff.fill(0, ptrEntry + 8, ptrEntry + 12);
   }
   return true;
 }
@@ -195,12 +243,15 @@ function sanitizeJpeg(b: Uint8Array, report: Report): Uint8Array {
     if (marker === 0xe1 && ascii(segment, 4, 6) === EXIF_HEADER) {
       if (scrubExif(segment.subarray(10), report)) kept.push(segment);
       else report.removed.add('unreadable EXIF metadata');
-    } else if (marker === 0xe1) {
-      report.removed.add('XMP metadata');
-    } else if (marker === 0xed) {
-      report.removed.add('IPTC/Photoshop metadata');
-    } else if (marker === 0xfe) {
-      report.removed.add('image comments');
+    } else if (marker === 0xe1 || marker === 0xed || marker === 0xfe) {
+      const payloadBytes = segment.subarray(4);
+      const exec = executablePayload(payloadBytes);
+      if (exec || containsScriptInjection(payloadBytes)) {
+        report.threats.push(`${exec ?? 'embedded script'} in JPEG metadata segment`);
+      }
+      if (marker === 0xe1) report.removed.add('XMP metadata');
+      else if (marker === 0xed) report.removed.add('IPTC/Photoshop metadata');
+      else report.removed.add('image comments');
     } else {
       kept.push(segment);
     }
@@ -258,9 +309,18 @@ function sanitizePng(b: Uint8Array, report: Report): Uint8Array {
     if (type[0] === type[0]!.toUpperCase() && !PNG_CRITICAL.has(type)) {
       report.malformed(`PNG contains an unknown critical chunk (${type})`);
     }
-    if (PNG_METADATA.has(type))
+    if (PNG_METADATA.has(type)) {
+      if (type === 'tEXt' || type === 'iTXt') {
+        const chunkData = b.subarray(i + 8, i + 8 + length);
+        const exec = executablePayload(chunkData);
+        if (exec || containsScriptInjection(chunkData)) {
+          report.threats.push(`${exec ?? 'embedded script'} in PNG ${type} chunk`);
+        }
+      }
       report.removed.add(type === 'eXIf' ? 'EXIF metadata (incl. GPS)' : 'text metadata');
-    else kept.push(b.subarray(i, end));
+    } else {
+      kept.push(b.subarray(i, end));
+    }
     i = end;
     if (type === 'IEND') break;
   }
@@ -316,6 +376,13 @@ async function sanitizePdf(b: Uint8Array, report: Report): Promise<Uint8Array> {
       const action = dict.get(PDFName.of('S'));
       const actionName = action instanceof PDFName ? action.decodeText() : '';
       if (PDF_DANGEROUS_ACTIONS[actionName]) found.add(PDF_DANGEROUS_ACTIONS[actionName]!);
+      const uriObj = dict.get(PDFName.of('URI'));
+      if (uriObj instanceof PDFString || uriObj instanceof PDFHexString) {
+        const uriVal = uriObj.decodeText().replace(/[\u0000-\u0020]/g, '').toLowerCase();
+        if (/^(?:javascript:|vbscript:|data:text\/html)/.test(uriVal)) {
+          found.add('malicious JavaScript URI action');
+        }
+      }
       for (const key of dict.keys()) {
         const label = PDF_DANGEROUS_KEYS[key.decodeText()];
         if (label) found.add(label);
@@ -329,6 +396,17 @@ async function sanitizePdf(b: Uint8Array, report: Report): Promise<Uint8Array> {
     }
   };
   for (const [, obj] of doc.context.enumerateIndirectObjects()) visit(obj, 0);
+
+  // Detect executable or script polyglots appended after the last %%EOF marker.
+  const tailStart = Math.max(0, b.length - 8192);
+  const tailText = ascii(b, tailStart, b.length - tailStart);
+  const eofIdx = tailText.lastIndexOf('%%EOF');
+  if (eofIdx !== -1) {
+    const afterEof = b.subarray(tailStart + eofIdx + 5);
+    const payload = executablePayload(afterEof);
+    if (payload) found.add(`${payload} hidden after PDF %%EOF marker`);
+  }
+
   report.threats.push(...found);
 
   if (doc.context.trailerInfo.Info) {
@@ -576,14 +654,27 @@ function concatBytes(parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-/** Identifies the format from magic bytes, so a renamed or mislabelled file cannot skip inspection. */
-function detectFormat(b: Uint8Array): SanitizedFormat | null {
-  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'jpeg';
-  if (PNG_SIGNATURE.every((v, i) => b[i] === v)) return 'png';
-  if (ascii(b, 0, 5) === '%PDF-') return 'pdf';
-  if (b.length >= 132 && ascii(b, 128, 4) === 'DICM') return 'dicom';
+/**
+ * Verifies binary magic numbers for supported clinical formats (JPEG, PNG, PDF, DICOM)
+ * so renamed or mislabelled files cannot bypass inspection.
+ */
+export function verifyMagicBytes(b: Uint8Array): SanitizedFormat | null {
+  if (b.length >= 4 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff && (b[3] ?? 0) >= 0xc0) {
+    return 'jpeg';
+  }
+  if (b.length >= PNG_SIGNATURE.length && PNG_SIGNATURE.every((v, i) => b[i] === v)) {
+    return 'png';
+  }
+  if (b.length >= 8 && /^%PDF-[12]\.\d/.test(ascii(b, 0, 8))) {
+    return 'pdf';
+  }
+  if (b.length >= 132 && ascii(b, 128, 4) === 'DICM') {
+    return 'dicom';
+  }
   return null;
 }
+
+const detectFormat = verifyMagicBytes;
 
 const MIME_FOR: Record<SanitizedFormat, string> = {
   jpeg: 'image/jpeg',

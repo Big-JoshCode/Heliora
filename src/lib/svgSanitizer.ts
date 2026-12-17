@@ -3,9 +3,10 @@
  * diagrams and avatars).
  *
  * DOMPurify runs with an SVG-only profile (no HTML or MathML). Before it sees
- * the document, DTD/ENTITY declarations and custom entity references are
- * removed so XXE gadgets and entity-encoded payloads cannot survive, and a
- * hook drops event handlers, script/data URIs and CSS expressions.
+ * the document, binary polyglot headers are rejected, DTD/ENTITY declarations,
+ * XML processing instructions and custom entity references are removed so XXE
+ * gadgets and entity-encoded payloads cannot survive, and a hook drops event
+ * handlers, script/data URIs, external <use> references and CSS expressions.
  *
  * The same helpers also sanitize SVG data URLs so avatars and viewer images
  * cannot be used as a script delivery channel.
@@ -16,16 +17,25 @@ import createDOMPurify, { type Config, type DOMPurify } from 'dompurify';
 const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
 const XLINK_NAMESPACE = 'http://www.w3.org/1999/xlink';
 
+const DTD_INTERNAL_SUBSET = /<!\s*DOCTYPE\b[^>[]*\[[\s\S]*?\]\s*>/gi;
 const DTD_DECLARATION = /<!\s*(?:DOCTYPE|ENTITY|ELEMENT|ATTLIST|NOTATION)\b[^>]*>/gi;
 const DTD_TERMINATOR = /\]\s*>/g;
+const PROCESSING_INSTRUCTION = /<\?[\s\S]*?\?>/gi;
+const XML_DECLARATION =
+  /^<\?xml\s+version\s*=\s*["'][^"']+["'](?:\s+encoding\s*=\s*["'][^"']+["'])?(?:\s+standalone\s*=\s*["'](?:yes|no)["'])?\s*\?>$/i;
 const CUSTOM_ENTITY =
   /&(?!amp;|lt;|gt;|quot;|apos;|nbsp;|#\d+;|#x[0-9a-f]+;)[A-Za-z_][\w.\-]*(?::[A-Za-z_][\w.\-]*)?;/gi;
 const CONTROL_WHITESPACE = /[\u0000-\u0020\u007F-\u009F\u200B-\u200F\uFEFF]/g;
 const SCRIPT_SCHEME =
-  /^(?:javascript|vbscript|livescript|mocha|data:text\/html|data:application\/javascript|data:image\/svg\+xml):/i;
-const DANGEROUS_CSS = /(?:expression\s*\(|@import|behavior\s*:|url\s*\(\s*['"]?\s*(?:javascript|vbscript):)/i;
+  /^(?:(?:javascript|vbscript|livescript|mocha)\s*:|data\s*:\s*(?:text\/html|text\/javascript|application\/(?:javascript|x-javascript|ecmascript|xhtml\+xml)|image\/svg\+xml)(?:[;,]|$))/i;
+const INLINE_SCRIPT_SCHEME =
+  /(?:javascript|vbscript|livescript|mocha)\s*:|data\s*:\s*(?:text\/html|text\/javascript|application\/(?:javascript|x-javascript|ecmascript|xhtml\+xml)|image\/svg\+xml)/i;
+const DANGEROUS_CSS =
+  /(?:expression\s*\(|@import|behavior\s*:|url\s*\(\s*['"]?\s*(?:javascript|vbscript|data\s*:\s*(?:text\/html|image\/svg\+xml)):?)/i;
 const EVENT_HANDLER = /\son[a-z]+\s*=/i;
 const SCRIPT_OR_FOREIGN_OBJECT = /<\s*\/?\s*(?:script|foreignObject|handler)\b/i;
+const BINARY_POLYGLOT_PREFIX = /^(?:GIF8[79]a|\x89PNG|\xff\xd8\xff|MZ|\x7fELF|%PDF-)/;
+const SAFE_FRAGMENT_REF = /^#[A-Za-z_][\w.:-]*$/;
 
 /** Accepts inert attribute values, safe schemes and raster data URIs only (DOMPurify checks every attribute value). */
 const SAFE_URI_REGEXP =
@@ -49,11 +59,17 @@ const SVG_CONFIG: Config = {
     'style',
     'animate',
     'animateTransform',
+    'animateMotion',
+    'animateColor',
     'set',
+    'discard',
     'audio',
     'video',
+    'applet',
+    'template',
+    'noscript',
   ],
-  FORBID_CONTENTS: ['script', 'foreignObject', 'style', 'handler'],
+  FORBID_CONTENTS: ['script', 'foreignObject', 'style', 'handler', 'template'],
   FORBID_ATTR: [
     'onload',
     'onerror',
@@ -63,11 +79,16 @@ const SVG_CONFIG: Config = {
     'onmouseover',
     'onfocus',
     'onblur',
+    'onanimationstart',
+    'ontoggle',
   ],
   KEEP_CONTENT: false,
   SANITIZE_DOM: true,
   RETURN_DOM: false,
 };
+
+/** Readonly DOMPurify SVG profile exported for security auditing and tests. */
+export const SVG_SANITIZER_CONFIG: Readonly<Config> = Object.freeze({ ...SVG_CONFIG });
 
 const TEXT_CONFIG: Config = {
   USE_PROFILES: {},
@@ -99,11 +120,28 @@ function compactScheme(value: string): string {
 
 function stripDeclarations(source: string, removed: string[]): string {
   let out = source;
-  if (DTD_DECLARATION.test(out) || /\]\s*>/.test(out)) {
-    out = out.replace(DTD_DECLARATION, '').replace(DTD_TERMINATOR, '');
+  if (DTD_INTERNAL_SUBSET.test(out) || DTD_DECLARATION.test(out) || /\]\s*>/.test(out)) {
+    out = out
+      .replace(DTD_INTERNAL_SUBSET, '')
+      .replace(DTD_DECLARATION, '')
+      .replace(DTD_TERMINATOR, '');
     removed.push('external entity / DTD declarations (XXE)');
   }
+  DTD_INTERNAL_SUBSET.lastIndex = 0;
   DTD_DECLARATION.lastIndex = 0;
+
+  let hadUnsafePi = false;
+  out = out.replace(PROCESSING_INSTRUCTION, (match) => {
+    if (!XML_DECLARATION.test(match.trim())) {
+      hadUnsafePi = true;
+    }
+    return '';
+  });
+  PROCESSING_INSTRUCTION.lastIndex = 0;
+  if (hadUnsafePi) {
+    removed.push('XML processing instructions');
+  }
+
   if (CUSTOM_ENTITY.test(out)) {
     out = out.replace(CUSTOM_ENTITY, '');
     removed.push('unresolved custom entity references');
@@ -113,7 +151,7 @@ function stripDeclarations(source: string, removed: string[]): string {
 }
 
 function installUriHook(instance: DOMPurify): void {
-  instance.addHook('uponSanitizeAttribute', (_node, data) => {
+  instance.addHook('uponSanitizeAttribute', (node, data) => {
     const name = data.attrName.toLowerCase();
     const value = data.attrValue ?? '';
     if (name.startsWith('on')) {
@@ -121,11 +159,25 @@ function installUriHook(instance: DOMPurify): void {
       data.forceKeepAttr = false;
       return;
     }
-    if (/^(?:href|xlink:href|src|action|formaction|data|filter|clip-path|fill|stroke)$/.test(name)) {
+    if (
+      /^(?:href|xlink:href|src|action|formaction|data|filter|clip-path|fill|stroke|mask|marker-start|marker-mid|marker-end|to|from|values)$/.test(
+        name,
+      )
+    ) {
       const compact = compactScheme(value);
-      if (SCRIPT_SCHEME.test(compact) || (compact.startsWith('data:') && !/^data:image\/(?:png|jpe?g|gif|webp|avif);/.test(compact))) {
+      if (
+        SCRIPT_SCHEME.test(compact) ||
+        (compact.startsWith('data:') && !/^data:image\/(?:png|jpe?g|gif|webp|avif);/.test(compact))
+      ) {
         data.keepAttr = false;
         data.forceKeepAttr = false;
+        return;
+      }
+      const tagName = typeof node?.nodeName === 'string' ? node.nodeName.toLowerCase() : '';
+      if (tagName === 'use' && (name === 'href' || name === 'xlink:href') && !SAFE_FRAGMENT_REF.test(value.trim())) {
+        data.keepAttr = false;
+        data.forceKeepAttr = false;
+        return;
       }
     }
     if (name === 'style' && DANGEROUS_CSS.test(value)) {
@@ -162,20 +214,34 @@ function purifier(kind: 'svg' | 'text'): DOMPurify | null {
 /** Removes active content without a DOM, used only when no window is available. */
 function stripWithoutDom(source: string): string {
   return source
-    .replace(/<\s*(?:script|foreignObject|handler)\b[^>]*>[\s\S]*?<\s*\/\s*(?:script|foreignObject|handler)\s*>/gi, '')
-    .replace(/<\s*\/?\s*(?:script|foreignObject|handler|iframe|object|embed|style|animate|set)\b[^>]*>/gi, '')
+    .replace(
+      /<\s*(?:script|foreignObject|handler|style|template)\b[^>]*>[\s\S]*?<\s*\/\s*(?:script|foreignObject|handler|style|template)\s*>/gi,
+      '',
+    )
+    .replace(
+      /<\s*\/?\s*(?:script|foreignObject|handler|iframe|object|embed|style|animate|animateTransform|animateMotion|animateColor|set|discard|applet|template|noscript)\b[^>]*>/gi,
+      '',
+    )
     .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/\s(?:href|xlink:href|src|action|formaction|data|fill|stroke)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, (attr) =>
-      SCRIPT_SCHEME.test(compactScheme(attr)) ? '' : attr,
+    .replace(
+      /\s(?:href|xlink:href|src|action|formaction|data|fill|stroke)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi,
+      (attr) => (INLINE_SCRIPT_SCHEME.test(compactScheme(attr)) ? '' : attr),
     );
 }
 
 /**
  * Sanitizes an SVG document with a strict SVG/XML profile.
- * @throws {UnsafeSvgError} If the input is not SVG or is not a valid SVG document.
+ * @throws {UnsafeSvgError} If the input is not SVG, carries a binary polyglot header,
+ *   or is not a valid SVG document.
  */
 export function sanitizeSvg(source: string): SvgSanitizationResult {
-  if (typeof source !== 'string' || !/<\s*svg\b/i.test(source)) {
+  if (typeof source !== 'string') {
+    throw new UnsafeSvgError(['content is not an SVG document']);
+  }
+  if (BINARY_POLYGLOT_PREFIX.test(source)) {
+    throw new UnsafeSvgError(['binary polyglot header detected before SVG root']);
+  }
+  if (!/<\s*svg\b/i.test(source)) {
     throw new UnsafeSvgError(['content is not an SVG document']);
   }
   const removed: string[] = [];
@@ -192,7 +258,7 @@ export function sanitizeSvg(source: string): SvgSanitizationResult {
   if (SCRIPT_OR_FOREIGN_OBJECT.test(output) || EVENT_HANDLER.test(output)) {
     throw new UnsafeSvgError(['active SVG content survived sanitization']);
   }
-  if (SCRIPT_SCHEME.test(compactScheme(output))) {
+  if (INLINE_SCRIPT_SCHEME.test(compactScheme(output))) {
     throw new UnsafeSvgError(['script pseudo-protocol survived sanitization']);
   }
   return { svg: output, removed };
@@ -258,6 +324,6 @@ export function containsMarkupPayload(value: string): boolean {
   return (
     /<\s*\/?\s*[a-z][\w:-]*\b[^>]*>/i.test(stripped) ||
     EVENT_HANDLER.test(stripped) ||
-    SCRIPT_SCHEME.test(compactScheme(stripped))
+    INLINE_SCRIPT_SCHEME.test(compactScheme(stripped))
   );
 }
