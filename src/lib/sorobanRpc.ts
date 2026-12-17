@@ -669,3 +669,182 @@ export function buildRestoreFootprintOp() {
 }
 
 
+
+/* ─── Soroban Gas Fee Estimator & Footprint Parser (#205) ─────────── */
+
+export const STROOPS_PER_XLM = 10_000_000;
+export const SOROBAN_FEE_SAFETY_BUFFER_RATE = 0.15;
+export const DEFAULT_BASE_INCLUSION_FEE_STROOPS = 100;
+export const DEFAULT_XLM_USD_RATE = 0.12;
+
+export interface SorobanResourceFootprint {
+  readOnlyCount: number;
+  readWriteCount: number;
+  cpuInstructions: number;
+  readBytes: number;
+  writeBytes: number;
+  memoryBytes: number;
+}
+
+export interface SorobanSimulationLike {
+  minResourceFee?: string | number | undefined;
+  transactionData?:
+    | string
+    | xdr.SorobanTransactionData
+    | {
+        build?: () => xdr.SorobanTransactionData;
+        resources?: () => {
+          footprint: () => {
+            readOnly: () => unknown[];
+            readWrite: () => unknown[];
+          };
+          instructions: () => number;
+          diskReadBytes?: () => number;
+          readBytes?: () => number;
+          writeBytes: () => number;
+        };
+      }
+    | undefined;
+  cost?: {
+    cpuInsns?: string | number | undefined;
+    memBytes?: string | number | undefined;
+  } | undefined;
+  footprint?: {
+    readOnly?: unknown[] | undefined;
+    readWrite?: unknown[] | undefined;
+    readBytes?: number | undefined;
+    writeBytes?: number | undefined;
+  } | undefined;
+}
+
+export interface SorobanGasFeeEstimate {
+  minResourceFeeStroops: number;
+  safetyBufferStroops: number;
+  bufferedResourceFeeStroops: number;
+  baseInclusionFeeStroops: number;
+  totalFeeStroops: number;
+  safetyBufferPercent: number;
+  minResourceFeeXlm: number;
+  safetyBufferXlm: number;
+  totalFeeXlm: number;
+  xlmUsdRate: number;
+  totalFeeUsd: number;
+  formattedXlm: string;
+  formattedUsd: string;
+  footprint: SorobanResourceFootprint;
+}
+
+export interface EstimateSorobanGasFeeOptions {
+  /** Current XLM/USD exchange rate used for USD breakdown (default: 0.12). */
+  xlmUsdRate?: number | undefined;
+  /** Safety buffer multiplier applied to minResourceFee (default: 0.15 = 15%). */
+  safetyBufferRate?: number | undefined;
+  /** Classic Stellar base inclusion fee in stroops (default: 100 stroops). */
+  baseInclusionFeeStroops?: number | undefined;
+}
+
+/**
+ * Parses the Soroban resource footprint (read-only/read-write ledger keys,
+ * CPU instructions, read/write bytes, and memory bytes) from a simulation response.
+ */
+export function parseSimulationResourceFootprint(
+  simulation: SorobanSimulationLike,
+): SorobanResourceFootprint {
+  let readOnlyCount = simulation.footprint?.readOnly?.length ?? 0;
+  let readWriteCount = simulation.footprint?.readWrite?.length ?? 0;
+  let cpuInstructions = Number(simulation.cost?.cpuInsns ?? 0);
+  let readBytes = Number(simulation.footprint?.readBytes ?? 0);
+  let writeBytes = Number(simulation.footprint?.writeBytes ?? 0);
+  const memoryBytes = Number(simulation.cost?.memBytes ?? 0);
+
+  if (simulation.transactionData) {
+    try {
+      let txData: xdr.SorobanTransactionData | null = null;
+      if (typeof simulation.transactionData === 'string') {
+        txData = xdr.SorobanTransactionData.fromXDR(simulation.transactionData, 'base64');
+      } else if (typeof (simulation.transactionData as { build?: unknown }).build === 'function') {
+        txData = (simulation.transactionData as { build: () => xdr.SorobanTransactionData }).build();
+      } else if (typeof (simulation.transactionData as { resources?: unknown }).resources === 'function') {
+        txData = simulation.transactionData as xdr.SorobanTransactionData;
+      }
+
+      if (txData) {
+        const resources = txData.resources();
+        const fp = resources.footprint();
+        readOnlyCount = fp.readOnly().length;
+        readWriteCount = fp.readWrite().length;
+        const instr = Number(resources.instructions());
+        if (Number.isFinite(instr) && instr > 0) {
+          cpuInstructions = instr;
+        }
+        const rawReadBytes =
+          typeof (resources as unknown as { diskReadBytes?: () => number }).diskReadBytes === 'function'
+            ? (resources as unknown as { diskReadBytes: () => number }).diskReadBytes()
+            : typeof (resources as unknown as { readBytes?: () => number }).readBytes === 'function'
+              ? (resources as unknown as { readBytes: () => number }).readBytes()
+              : 0;
+        readBytes = Number(rawReadBytes) || readBytes;
+        writeBytes = Number(resources.writeBytes()) || writeBytes;
+      }
+    } catch {
+      // Fall back to cost/footprint fields if XDR decoding is unavailable
+    }
+  }
+
+  return {
+    readOnlyCount: Math.max(0, Number.isFinite(readOnlyCount) ? readOnlyCount : 0),
+    readWriteCount: Math.max(0, Number.isFinite(readWriteCount) ? readWriteCount : 0),
+    cpuInstructions: Math.max(0, Number.isFinite(cpuInstructions) ? cpuInstructions : 0),
+    readBytes: Math.max(0, Number.isFinite(readBytes) ? readBytes : 0),
+    writeBytes: Math.max(0, Number.isFinite(writeBytes) ? writeBytes : 0),
+    memoryBytes: Math.max(0, Number.isFinite(memoryBytes) ? memoryBytes : 0),
+  };
+}
+
+/**
+ * Estimates Soroban gas fees from a simulation response by parsing `minResourceFee`
+ * and resource footprint, applying a 15% safety buffer, and computing an XLM/USD breakdown.
+ */
+export function estimateSorobanGasFee(
+  simulation: SorobanSimulationLike,
+  options: EstimateSorobanGasFeeOptions = {},
+): SorobanGasFeeEstimate {
+  const rawMinFee = Number(simulation.minResourceFee ?? 0);
+  if (!Number.isFinite(rawMinFee) || rawMinFee < 0) {
+    throw new Error(`Invalid minResourceFee in Soroban simulation: ${String(simulation.minResourceFee)}`);
+  }
+
+  const safetyBufferRate = options.safetyBufferRate ?? SOROBAN_FEE_SAFETY_BUFFER_RATE;
+  const baseInclusionFeeStroops =
+    options.baseInclusionFeeStroops ?? DEFAULT_BASE_INCLUSION_FEE_STROOPS;
+  const xlmUsdRate = options.xlmUsdRate ?? DEFAULT_XLM_USD_RATE;
+
+  const minResourceFeeStroops = Math.ceil(rawMinFee);
+  const safetyBufferStroops = Math.ceil(minResourceFeeStroops * safetyBufferRate);
+  const bufferedResourceFeeStroops = minResourceFeeStroops + safetyBufferStroops;
+  const totalFeeStroops = baseInclusionFeeStroops + bufferedResourceFeeStroops;
+
+  const minResourceFeeXlm = minResourceFeeStroops / STROOPS_PER_XLM;
+  const safetyBufferXlm = safetyBufferStroops / STROOPS_PER_XLM;
+  const totalFeeXlm = totalFeeStroops / STROOPS_PER_XLM;
+  const totalFeeUsd = totalFeeXlm * xlmUsdRate;
+
+  const footprint = parseSimulationResourceFootprint(simulation);
+
+  return {
+    minResourceFeeStroops,
+    safetyBufferStroops,
+    bufferedResourceFeeStroops,
+    baseInclusionFeeStroops,
+    totalFeeStroops,
+    safetyBufferPercent: Math.round(safetyBufferRate * 100),
+    minResourceFeeXlm,
+    safetyBufferXlm,
+    totalFeeXlm,
+    xlmUsdRate,
+    totalFeeUsd,
+    formattedXlm: `${totalFeeXlm.toFixed(7)} XLM`,
+    formattedUsd: `$${totalFeeUsd.toFixed(4)}`,
+    footprint,
+  };
+}

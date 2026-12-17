@@ -7,10 +7,15 @@ import DiagnosisCodeInput from './DiagnosisCodeInput';
 import { checkMedicationInteractions } from '@/services/drugInteractionService';
 import { useWalletStore } from '@/store/useWalletStore';
 import { STELLAR_CONFIG } from '@/lib/stellar';
-import { TransactionBuilder, Networks, Operation, Asset, Memo } from '@stellar/stellar-sdk';
+import { TransactionBuilder, Networks, Operation, Asset, Memo, StrKey } from '@stellar/stellar-sdk';
 import type { DiagnosisCode, MedicationCheckResult } from '@/types';
-import { AlertTriangle, AlertOctagon, ShieldAlert, Info, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, AlertOctagon, ShieldAlert, Info, ShieldCheck, Clock } from 'lucide-react';
 import { verifyPrescriptionDosage } from '@/lib/zkEligibility';
+import {
+  buildIssuePrescriptionClaimInvocation,
+  computeExpirationCountdown,
+  createPrescriptionClaimToken,
+} from '@/lib/timeBoundAccess';
 import PrescriptionPresets, { type PrescriptionPreset } from './PrescriptionPresets';
 import {
   enqueueClinicalRecord,
@@ -42,6 +47,8 @@ export default function NewRecordForm({ patientAddress, onSuccess, patientAllerg
   const [isChecking, setIsChecking] = useState(false);
   const [zkThreshold, setZkThreshold] = useState<number>(20);
   const [zkStatus, setZkStatus] = useState<'idle' | 'verified' | 'exceeded'>('idle');
+  const [pharmacyAddress, setPharmacyAddress] = useState('');
+  const [claimExpiryHours, setClaimExpiryHours] = useState<number>(72);
   const [outbox, setOutbox] = useState<ClinicalOutboxItem[]>([]);
   const [outboxOpen, setOutboxOpen] = useState(false);
   const [isSyncingOutbox, setIsSyncingOutbox] = useState(false);
@@ -181,6 +188,8 @@ export default function NewRecordForm({ patientAddress, onSuccess, patientAllerg
     let active = true;
     if (!form.prescription.trim()) {
       setCheckResult(null);
+      setPharmacyAddress('');
+      setClaimExpiryHours(72);
       return;
     }
 
@@ -293,6 +302,32 @@ export default function NewRecordForm({ patientAddress, onSuccess, patientAllerg
       }
 
       const record = await createRecord(payload);
+
+      // Prepare Soroban time-bound prescription claim token when pharmacy address is provided (#204)
+      const trimmedPharmacy = pharmacyAddress.trim();
+      const claimToken =
+        trimmedPharmacy &&
+        publicKey &&
+        StrKey.isValidEd25519PublicKey(trimmedPharmacy) &&
+        StrKey.isValidEd25519PublicKey(patientAddress) &&
+        StrKey.isValidEd25519PublicKey(publicKey)
+          ? createPrescriptionClaimToken({
+              prescriptionId: record.id,
+              patientAddress,
+              pharmacyAddress: trimmedPharmacy,
+              prescriberAddress: publicKey,
+              ttlSeconds: Math.max(1, claimExpiryHours) * 3600,
+            })
+          : null;
+
+      if (claimToken && STELLAR_CONFIG.sorobanContractId && StrKey.isValidContract(STELLAR_CONFIG.sorobanContractId)) {
+        buildIssuePrescriptionClaimInvocation(STELLAR_CONFIG.sorobanContractId, {
+          patientAddress: claimToken.patientAddress,
+          pharmacyAddress: claimToken.pharmacyAddress,
+          expirationTimestamp: claimToken.expiresAt,
+          prescriptionId: claimToken.prescriptionId,
+        });
+      }
 
       // Build a minimal Stellar tx as on-chain proof
       if (window.freighter && publicKey) {
@@ -549,6 +584,52 @@ export default function NewRecordForm({ patientAddress, onSuccess, patientAllerg
                   Dosage Boundary Exceeded: {extractedDosageMg}mg exceeds safe threshold for reference patient weight at {zkThreshold}mg/kg.
                 </span>
               </div>
+            )}
+          </div>
+        )}
+
+        {/* Time-Bound Prescription Claim Token Configuration (#204) */}
+        {form.prescription.trim().length > 0 && (
+          <div className="mt-2 p-2.5 rounded-lg border border-border bg-surface-card text-xs space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-text-1 flex items-center gap-1.5 text-2xs sm:text-xs">
+                <Clock className="w-3.5 h-3.5 text-primary-400 shrink-0" />
+                Time-Bound Pharmacy Claim Token (Soroban)
+              </span>
+              <span className="text-2xs font-mono text-text-3">
+                Auto-expires in{' '}
+                {
+                  computeExpirationCountdown(
+                    Math.floor(Date.now() / 1000) + Math.max(1, claimExpiryHours) * 3600,
+                  ).formatted
+                }
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <input
+                type="text"
+                value={pharmacyAddress}
+                onChange={(e) => setPharmacyAddress(e.target.value)}
+                placeholder="Pharmacy Stellar address (G…)"
+                aria-label="Pharmacy Stellar address for claim token"
+                className="sm:col-span-2 rounded border border-border bg-surface-inset px-2.5 py-1.5 text-xs text-text-1 font-mono focus:outline-none focus:ring-2 focus:ring-border-focus"
+              />
+              <select
+                value={claimExpiryHours}
+                onChange={(e) => setClaimExpiryHours(Number(e.target.value))}
+                aria-label="Prescription claim token expiration window"
+                className="rounded border border-border bg-surface-inset px-2 py-1.5 text-xs text-text-1 focus:outline-none focus:ring-2 focus:ring-border-focus"
+              >
+                <option value={24}>Expires in 24 hours</option>
+                <option value={72}>Expires in 72 hours</option>
+                <option value={168}>Expires in 7 days</option>
+                <option value={720}>Expires in 30 days</option>
+              </select>
+            </div>
+            {pharmacyAddress.trim() && !StrKey.isValidEd25519PublicKey(pharmacyAddress.trim()) && (
+              <p className="text-2xs text-amber-600">
+                Enter a valid Stellar public key (G…) to issue an on-chain claim token.
+              </p>
             )}
           </div>
         )}

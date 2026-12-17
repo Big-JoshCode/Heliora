@@ -489,3 +489,87 @@ export function reportCallQualityTelemetry(metrics: CallQualityMetrics): { alert
 
   return { alertTriggered };
 }
+
+
+/* ─── Stellar Transaction Submission Telemetry (#205) ───────────────────── */
+
+export interface TransactionSubmissionTelemetry {
+  operation: string;
+  network: string;
+  status: 'simulated' | 'submitted' | 'confirmed' | 'failed';
+  txHash?: string | undefined;
+  minResourceFeeStroops: number;
+  bufferedResourceFeeStroops: number;
+  totalFeeStroops: number;
+  totalFeeXlm: number;
+  totalFeeUsd?: number | undefined;
+  safetyBufferPercent: number;
+  cpuInstructions?: number | undefined;
+  readOnlyEntries?: number | undefined;
+  readWriteEntries?: number | undefined;
+  durationMs?: number | undefined;
+  errorCode?: string | undefined;
+}
+
+/**
+ * Records structured Stellar/Soroban transaction submission and gas fee telemetry
+ * to Sentry with automatic PII scrubbing.
+ */
+export function recordTransactionSubmissionTelemetry(
+  telemetry: TransactionSubmissionTelemetry,
+): void {
+  const attributes = scrubData({
+    'stellar.operation': telemetry.operation,
+    'stellar.network': telemetry.network,
+    'stellar.status': telemetry.status,
+    'stellar.fee.min_resource_stroops': telemetry.minResourceFeeStroops,
+    'stellar.fee.buffered_resource_stroops': telemetry.bufferedResourceFeeStroops,
+    'stellar.fee.total_stroops': telemetry.totalFeeStroops,
+    'stellar.fee.total_xlm': telemetry.totalFeeXlm,
+    'stellar.fee.safety_buffer_pct': telemetry.safetyBufferPercent,
+    ...(telemetry.txHash ? { 'stellar.tx_hash': telemetry.txHash } : {}),
+    ...(telemetry.totalFeeUsd !== undefined ? { 'stellar.fee.total_usd': telemetry.totalFeeUsd } : {}),
+    ...(telemetry.cpuInstructions !== undefined
+      ? { 'stellar.footprint.cpu_instructions': telemetry.cpuInstructions }
+      : {}),
+    ...(telemetry.readOnlyEntries !== undefined
+      ? { 'stellar.footprint.read_only': telemetry.readOnlyEntries }
+      : {}),
+    ...(telemetry.readWriteEntries !== undefined
+      ? { 'stellar.footprint.read_write': telemetry.readWriteEntries }
+      : {}),
+    ...(telemetry.durationMs !== undefined ? { 'stellar.duration_ms': telemetry.durationMs } : {}),
+    ...(telemetry.errorCode ? { 'stellar.error_code': telemetry.errorCode } : {}),
+  });
+
+  Sentry.startSpan(
+    {
+      name: `stellar.telemetry.${telemetry.operation}`,
+      op: 'stellar.tx_submission',
+      attributes,
+    },
+    (span) => {
+      for (const [key, val] of Object.entries(attributes)) {
+        if (typeof val === 'number' || typeof val === 'string' || typeof val === 'boolean') {
+          span.setAttribute(key, val);
+        }
+      }
+    },
+  );
+
+  Sentry.addBreadcrumb({
+    category: 'stellar.telemetry',
+    message: `Soroban tx ${telemetry.operation} (${telemetry.status}) — ${telemetry.totalFeeXlm.toFixed(7)} XLM`,
+    level: telemetry.status === 'failed' ? 'warning' : 'info',
+    data: attributes,
+  });
+
+  if (telemetry.status === 'failed') {
+    Sentry.captureMessage(
+      scrubString(
+        `Stellar transaction submission failed for ${telemetry.operation}${telemetry.errorCode ? ` (${telemetry.errorCode})` : ''}`,
+      ),
+      'warning',
+    );
+  }
+}

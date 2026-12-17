@@ -1,13 +1,17 @@
 import { Buffer } from 'buffer';
 import {
+  Asset,
   BASE_FEE,
+  Contract,
   Keypair,
   Memo,
   Networks,
+  Operation,
   StrKey,
   TransactionBuilder,
   hash as sha256,
   rpc,
+  type Transaction,
   type xdr,
 } from '@stellar/stellar-sdk';
 import { signMessage, signTransaction } from '@stellar/freighter-api';
@@ -1092,4 +1096,443 @@ export async function lookupFederationByAccount(
     reverseFederationCache.set(cacheKey, cached);
   }
   return cached;
+}
+
+/* ─── Multi-Operation Atomic Appointment Checkout Batches (#198) ──────── */
+
+const MAX_MANAGE_DATA_BYTES = 64;
+
+export type AtomicBatchOperationKind = 'payment' | 'invokeHostFunction' | 'manageData';
+
+export interface AppointmentCheckoutPaymentInput {
+  destination: string;
+  amount: string;
+  asset?: Asset | undefined;
+}
+
+export interface AppointmentCheckoutContractInput {
+  contractId: string;
+  method: string;
+  args: xdr.ScVal[];
+  operation?: xdr.Operation | undefined;
+}
+
+export interface AppointmentCheckoutDataRecordInput {
+  name: string;
+  value: string | Buffer | null;
+}
+
+export interface StellarSourceAccount {
+  accountId(): string;
+  sequenceNumber(): string;
+  incrementSequenceNumber(): void;
+}
+
+export interface AppointmentCheckoutBatchParams {
+  sourceAccount: StellarSourceAccount;
+  payment: AppointmentCheckoutPaymentInput;
+  contractInvocation: AppointmentCheckoutContractInput;
+  dataRecord: AppointmentCheckoutDataRecordInput;
+  memo?: Memo | undefined;
+  fee?: string | undefined;
+  timeoutSeconds?: number | undefined;
+  networkPassphrase?: string | undefined;
+}
+
+export interface BuiltAppointmentCheckoutBatch {
+  transaction: Transaction;
+  xdr: string;
+  operationKinds: readonly [
+    'payment',
+    'invokeHostFunction',
+    'manageData',
+  ];
+  operationCount: 3;
+}
+
+export interface AtomicBatchSimulationDiagnostic {
+  failedPhase: 'validation' | 'simulate' | 'sign' | 'submit' | 'confirm';
+  failedOperationIndex?: number | undefined;
+  failedOperationKind?: AtomicBatchOperationKind | undefined;
+  reason: string;
+  rawError?: string | undefined;
+  rolledBack: true;
+  atomicGuarantee: string;
+}
+
+export class AtomicBatchRollbackError extends Error {
+  public readonly diagnostic: AtomicBatchSimulationDiagnostic;
+
+  constructor(diagnostic: AtomicBatchSimulationDiagnostic, cause?: unknown) {
+    const opSuffix =
+      diagnostic.failedOperationIndex !== undefined && diagnostic.failedOperationKind
+        ? ` [operation #${diagnostic.failedOperationIndex + 1}: ${diagnostic.failedOperationKind}]`
+        : '';
+    super(
+      `Atomic appointment checkout rolled back during ${diagnostic.failedPhase}${opSuffix}: ${diagnostic.reason}`,
+    );
+    this.name = 'AtomicBatchRollbackError';
+    this.diagnostic = diagnostic;
+    if (cause !== undefined) {
+      (this as { cause?: unknown }).cause = cause;
+    }
+    Object.setPrototypeOf(this, AtomicBatchRollbackError.prototype);
+  }
+}
+
+export interface AtomicCheckoutRpcServer {
+  getAccount(address: string): Promise<StellarSourceAccount>;
+  simulateTransaction(tx: Transaction): Promise<rpc.Api.SimulateTransactionResponse>;
+  sendTransaction(tx: Transaction): Promise<rpc.Api.SendTransactionResponse>;
+  pollTransaction(
+    hash: string,
+    opts?: { attempts?: number },
+  ): Promise<rpc.Api.GetTransactionResponse>;
+}
+
+export interface ExecuteAtomicCheckoutParams {
+  source: string;
+  sourceAccount?: StellarSourceAccount | undefined;
+  payment: AppointmentCheckoutPaymentInput;
+  contractInvocation: AppointmentCheckoutContractInput;
+  dataRecord: AppointmentCheckoutDataRecordInput;
+  memo?: Memo | undefined;
+  fee?: string | undefined;
+  timeoutSeconds?: number | undefined;
+  networkPassphrase?: string | undefined;
+  spanName?: string | undefined;
+}
+
+export interface AtomicCheckoutResult {
+  hash: string;
+  signedXdr: string;
+  operationCount: 3;
+  operationKinds: readonly ['payment', 'invokeHostFunction', 'manageData'];
+  signaturesRequired: 1;
+  status: 'CONFIRMED';
+}
+
+const ATOMIC_ROLLBACK_GUARANTEE =
+  'No operations were committed on-chain; payment, contract invocation, and data record were atomically aborted.';
+
+/**
+ * Validates and builds a single Stellar Transaction envelope combining:
+ *   1. Payment operation (consultation fee)
+ *   2. Soroban contract invocation (appointment booking / escrow lock)
+ *   3. ManageData operation (on-chain appointment data record)
+ *
+ * Because all three operations live in one Stellar transaction envelope, they
+ * require only a single wallet signature and execute atomically on-chain.
+ */
+export function buildAppointmentCheckoutBatch(
+  params: AppointmentCheckoutBatchParams,
+): BuiltAppointmentCheckoutBatch {
+  const { payment, contractInvocation, dataRecord } = params;
+
+  if (!StrKey.isValidEd25519PublicKey(payment.destination)) {
+    throw new AtomicBatchRollbackError({
+      failedPhase: 'validation',
+      failedOperationIndex: 0,
+      failedOperationKind: 'payment',
+      reason: 'Payment destination must be a valid Stellar Ed25519 public key (G...).',
+      rolledBack: true,
+      atomicGuarantee: ATOMIC_ROLLBACK_GUARANTEE,
+    });
+  }
+
+  const parsedAmount = Number(payment.amount);
+  if (!payment.amount || !Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+    throw new AtomicBatchRollbackError({
+      failedPhase: 'validation',
+      failedOperationIndex: 0,
+      failedOperationKind: 'payment',
+      reason: 'Payment amount must be a positive decimal string.',
+      rolledBack: true,
+      atomicGuarantee: ATOMIC_ROLLBACK_GUARANTEE,
+    });
+  }
+
+  if (!contractInvocation.operation && !StrKey.isValidContract(contractInvocation.contractId)) {
+    throw new AtomicBatchRollbackError({
+      failedPhase: 'validation',
+      failedOperationIndex: 1,
+      failedOperationKind: 'invokeHostFunction',
+      reason: 'Contract ID must be a valid Stellar contract address (C...).',
+      rolledBack: true,
+      atomicGuarantee: ATOMIC_ROLLBACK_GUARANTEE,
+    });
+  }
+
+  if (!contractInvocation.operation && !contractInvocation.method.trim()) {
+    throw new AtomicBatchRollbackError({
+      failedPhase: 'validation',
+      failedOperationIndex: 1,
+      failedOperationKind: 'invokeHostFunction',
+      reason: 'Contract invocation method name is required.',
+      rolledBack: true,
+      atomicGuarantee: ATOMIC_ROLLBACK_GUARANTEE,
+    });
+  }
+
+  const nameBytes = Buffer.byteLength(dataRecord.name, 'utf8');
+  if (nameBytes === 0 || nameBytes > MAX_MANAGE_DATA_BYTES) {
+    throw new AtomicBatchRollbackError({
+      failedPhase: 'validation',
+      failedOperationIndex: 2,
+      failedOperationKind: 'manageData',
+      reason: `Data record name must be between 1 and ${MAX_MANAGE_DATA_BYTES} UTF-8 bytes.`,
+      rolledBack: true,
+      atomicGuarantee: ATOMIC_ROLLBACK_GUARANTEE,
+    });
+  }
+
+  if (dataRecord.value !== null) {
+    const valueBytes = Buffer.isBuffer(dataRecord.value)
+      ? dataRecord.value.byteLength
+      : Buffer.byteLength(dataRecord.value, 'utf8');
+    if (valueBytes > MAX_MANAGE_DATA_BYTES) {
+      throw new AtomicBatchRollbackError({
+        failedPhase: 'validation',
+        failedOperationIndex: 2,
+        failedOperationKind: 'manageData',
+        reason: `Data record value must be at most ${MAX_MANAGE_DATA_BYTES} bytes.`,
+        rolledBack: true,
+        atomicGuarantee: ATOMIC_ROLLBACK_GUARANTEE,
+      });
+    }
+  }
+
+  const paymentOp = Operation.payment({
+    destination: payment.destination,
+    asset: payment.asset ?? Asset.native(),
+    amount: payment.amount,
+  });
+
+  const contractOp =
+    contractInvocation.operation ??
+    new Contract(contractInvocation.contractId).call(
+      contractInvocation.method,
+      ...contractInvocation.args,
+    );
+
+  const manageDataOp = Operation.manageData({
+    name: dataRecord.name,
+    value: dataRecord.value,
+  });
+
+  const baseFee = params.fee ?? String(Number(BASE_FEE) * 3);
+  const builder = new TransactionBuilder(params.sourceAccount, {
+    fee: baseFee,
+    networkPassphrase: params.networkPassphrase ?? STELLAR_CONFIG.passphrase,
+  })
+    .addOperation(paymentOp)
+    .addOperation(contractOp)
+    .addOperation(manageDataOp)
+    .setTimeout(params.timeoutSeconds ?? SOROBAN_TX_TIMEOUT_SECONDS);
+
+  if (params.memo) {
+    builder.addMemo(params.memo);
+  }
+
+  const transaction = builder.build();
+  const operationKinds = ['payment', 'invokeHostFunction', 'manageData'] as const;
+
+  return {
+    transaction,
+    xdr: transaction.toXDR(),
+    operationKinds,
+    operationCount: 3,
+  };
+}
+
+/**
+ * Inspects a Soroban simulation error or thrown exception and returns a structured
+ * rollback diagnostic identifying the failed operation (when available).
+ */
+export function parseBatchSimulationDiagnostic(
+  errorOrResponse: unknown,
+  operationKinds: readonly AtomicBatchOperationKind[] = [
+    'payment',
+    'invokeHostFunction',
+    'manageData',
+  ],
+): AtomicBatchSimulationDiagnostic {
+  const rawError =
+    typeof errorOrResponse === 'string'
+      ? errorOrResponse
+      : errorOrResponse instanceof Error
+        ? errorOrResponse.message
+        : typeof errorOrResponse === 'object' &&
+            errorOrResponse !== null &&
+            'error' in errorOrResponse &&
+            typeof (errorOrResponse as { error?: unknown }).error === 'string'
+          ? (errorOrResponse as { error: string }).error
+          : 'Unknown simulation failure';
+
+  let failedOperationIndex: number | undefined;
+  const opIndexMatch = rawError.match(/op(?:eration)?[\s#:\[]+(\d+)/i);
+  if (opIndexMatch && opIndexMatch[1]) {
+    const idx = Number.parseInt(opIndexMatch[1], 10);
+    if (idx >= 0 && idx < operationKinds.length) {
+      failedOperationIndex = idx;
+    }
+  }
+
+  if (failedOperationIndex === undefined) {
+    const lower = rawError.toLowerCase();
+    if (lower.includes('payment') || lower.includes('op_underfunded') || lower.includes('op_no_destination')) {
+      failedOperationIndex = 0;
+    } else if (
+      lower.includes('hosterror') ||
+      lower.includes('contract') ||
+      lower.includes('invoke') ||
+      lower.includes('scerror') ||
+      lower.includes('soroban')
+    ) {
+      failedOperationIndex = 1;
+    } else if (lower.includes('managedata') || lower.includes('manage_data') || lower.includes('data entry')) {
+      failedOperationIndex = 2;
+    }
+  }
+
+  const failedOperationKind =
+    failedOperationIndex !== undefined ? operationKinds[failedOperationIndex] : undefined;
+
+  return {
+    failedPhase: 'simulate',
+    failedOperationIndex,
+    failedOperationKind,
+    reason: rawError,
+    rawError,
+    rolledBack: true,
+    atomicGuarantee: ATOMIC_ROLLBACK_GUARANTEE,
+  };
+}
+
+/**
+ * Executes a multi-operation appointment checkout batch atomically under a single
+ * wallet signature:
+ *   1. Builds the 3-operation envelope (payment + contract invocation + manageData)
+ *   2. Simulates the transaction via Soroban RPC; on simulation error, throws an
+ *      `AtomicBatchRollbackError` with diagnostic details BEFORE requesting a signature
+ *   3. Signs the assembled envelope once via `sign`
+ *   4. Submits and polls until on-chain confirmation
+ */
+export async function executeAtomicAppointmentCheckout(
+  params: ExecuteAtomicCheckoutParams,
+  sign: TransactionSigner,
+  serverOverride?: AtomicCheckoutRpcServer,
+): Promise<AtomicCheckoutResult> {
+  if (!serverOverride && !STELLAR_CONFIG.sorobanRpcUrl) {
+    throw new Error('NEXT_PUBLIC_SOROBAN_RPC_URL is not configured.');
+  }
+
+  const server: AtomicCheckoutRpcServer =
+    serverOverride ?? (new rpc.Server(STELLAR_CONFIG.sorobanRpcUrl) as unknown as AtomicCheckoutRpcServer);
+  const passphrase = params.networkPassphrase ?? STELLAR_CONFIG.passphrase;
+
+  return traceStellarTransaction(
+    params.spanName ?? 'stellar.appointment_checkout_batch',
+    {
+      'stellar.network': STELLAR_CONFIG.network,
+      'stellar.batch.operation_count': 3,
+    },
+    async (step, setTxHash) => {
+      const built = await step('build', async () => {
+        const sourceAccount = params.sourceAccount ?? (await server.getAccount(params.source));
+        return buildAppointmentCheckoutBatch({
+          sourceAccount,
+          payment: params.payment,
+          contractInvocation: params.contractInvocation,
+          dataRecord: params.dataRecord,
+          memo: params.memo,
+          fee: params.fee,
+          timeoutSeconds: params.timeoutSeconds,
+          networkPassphrase: passphrase,
+        });
+      });
+
+      const preparedTx = await step('simulate', async () => {
+        let simulation: rpc.Api.SimulateTransactionResponse;
+        try {
+          simulation = await executeResilientRequest(() =>
+            server.simulateTransaction(built.transaction),
+          );
+        } catch (err) {
+          throw new AtomicBatchRollbackError(
+            parseBatchSimulationDiagnostic(err, built.operationKinds),
+            err,
+          );
+        }
+
+        if (rpc.Api.isSimulationError(simulation)) {
+          throw new AtomicBatchRollbackError(
+            parseBatchSimulationDiagnostic(simulation, built.operationKinds),
+          );
+        }
+
+        return rpc.assembleTransaction(built.transaction, simulation).build();
+      });
+
+      const signedXdr = await step('sign', async () => {
+        try {
+          return await sign(preparedTx.toXDR(), passphrase, params.source);
+        } catch (err) {
+          throw new AtomicBatchRollbackError(
+            {
+              failedPhase: 'sign',
+              reason: err instanceof Error ? err.message : 'Wallet rejected batch signature.',
+              rawError: err instanceof Error ? err.message : String(err),
+              rolledBack: true,
+              atomicGuarantee: ATOMIC_ROLLBACK_GUARANTEE,
+            },
+            err,
+          );
+        }
+      });
+
+      const sent = await step('submit', async () => {
+        const signedTx = TransactionBuilder.fromXDR(signedXdr, passphrase) as Transaction;
+        const response = await executeResilientRequest(() => server.sendTransaction(signedTx));
+        if (response.status !== 'PENDING' && response.status !== 'DUPLICATE') {
+          throw new AtomicBatchRollbackError({
+            failedPhase: 'submit',
+            reason: `Atomic batch was not accepted by Soroban RPC (${response.status}).`,
+            rawError: response.status,
+            rolledBack: true,
+            atomicGuarantee: ATOMIC_ROLLBACK_GUARANTEE,
+          });
+        }
+        return response;
+      });
+      setTxHash(sent.hash);
+
+      await step('confirm', async () => {
+        const result = await server.pollTransaction(sent.hash, {
+          attempts: SOROBAN_POLL_ATTEMPTS,
+        });
+        if (result.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
+          throw new AtomicBatchRollbackError({
+            failedPhase: 'confirm',
+            reason:
+              result.status === rpc.Api.GetTransactionStatus.FAILED
+                ? `Atomic checkout transaction ${sent.hash} failed on-chain and was rolled back.`
+                : `Atomic checkout transaction ${sent.hash} was not confirmed in time.`,
+            rawError: String(result.status),
+            rolledBack: true,
+            atomicGuarantee: ATOMIC_ROLLBACK_GUARANTEE,
+          });
+        }
+      });
+
+      return {
+        hash: sent.hash,
+        signedXdr,
+        operationCount: built.operationCount,
+        operationKinds: built.operationKinds,
+        signaturesRequired: 1,
+        status: 'CONFIRMED',
+      };
+    },
+  );
 }
