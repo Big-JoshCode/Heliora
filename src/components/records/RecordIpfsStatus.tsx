@@ -27,6 +27,8 @@ export default function RecordIpfsStatus({ recordId }: { recordId: string }) {
     queryKey: ['record-ipfs', recordId],
     queryFn: () => fetchRecordIpfsStorage(recordId),
     retry: false,
+    // Poll the pinning cluster while the pin is still in flight; stop once it is terminal.
+    refetchInterval: (query) => (query.state.data?.pinStatus === 'queued' ? 5_000 : false),
   });
   const cid = storage.data?.cid;
 
