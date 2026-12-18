@@ -457,3 +457,243 @@ export function helioraToFhirPatient(patient: HelioraPatient): FHIRPatient {
 
   return fhir;
 }
+
+/* ─── HL7 FHIR R4 MedicationRequest & AllergyIntolerance validators (#281) ─── */
+
+/** FHIR R4 code-system URIs for medication and allergen substance coding. */
+export const RXNORM_SYSTEM = 'http://www.nlm.nih.gov/research/umls/rxnorm';
+export const UNII_SYSTEM = 'http://fdasis.nlm.nih.gov';
+
+// FHIR R4 required value sets.
+const MEDICATIONREQUEST_STATUS: ReadonlySet<string> = new Set([
+  'active',
+  'on-hold',
+  'cancelled',
+  'completed',
+  'entered-in-error',
+  'stopped',
+  'draft',
+  'unknown',
+]);
+const MEDICATIONREQUEST_INTENT: ReadonlySet<string> = new Set([
+  'proposal',
+  'plan',
+  'order',
+  'original-order',
+  'reflex-order',
+  'filler-order',
+  'instance-order',
+  'option',
+]);
+const ALLERGY_CLINICAL_STATUS: ReadonlySet<string> = new Set(['active', 'inactive', 'resolved']);
+const ALLERGY_VERIFICATION_STATUS: ReadonlySet<string> = new Set([
+  'unconfirmed',
+  'confirmed',
+  'refuted',
+  'entered-in-error',
+]);
+const ALLERGY_TYPE: ReadonlySet<string> = new Set(['allergy', 'intolerance']);
+const ALLERGY_CATEGORY: ReadonlySet<string> = new Set(['food', 'medication', 'environment', 'biologic']);
+const ALLERGY_CRITICALITY: ReadonlySet<string> = new Set(['low', 'high', 'unable-to-assess']);
+
+export type FHIRIssueSeverity = 'error' | 'warning';
+
+/** A typed finding; `severity: 'warning'` never fails the resource. */
+export interface FHIRResourceIssue extends FHIRValidationError {
+  severity: FHIRIssueSeverity;
+  /** Stable machine-readable issue slug (e.g. `status.invalid`). */
+  code: string;
+}
+
+export interface FHIRResourceValidation {
+  resourceType: 'MedicationRequest' | 'AllergyIntolerance';
+  /** True when no `error`-severity issue was found. */
+  valid: boolean;
+  issues: FHIRResourceIssue[];
+}
+
+interface FHIRCoding {
+  system?: string;
+  code?: string;
+  display?: string;
+}
+
+function toRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+/** CodeableConcept → codings. Time O(k) in coding count. */
+function conceptCodings(codeableConcept: unknown): FHIRCoding[] {
+  const cc = toRecord(codeableConcept);
+  const raw = cc && Array.isArray(cc.coding) ? cc.coding : [];
+  const out: FHIRCoding[] = [];
+  for (const entry of raw) {
+    const c = toRecord(entry);
+    if (!c) continue;
+    out.push({
+      ...(typeof c.system === 'string' ? { system: c.system } : {}),
+      ...(typeof c.code === 'string' ? { code: c.code } : {}),
+      ...(typeof c.display === 'string' ? { display: c.display } : {}),
+    });
+  }
+  return out;
+}
+
+const statusCode = (codeableConcept: unknown): string | undefined =>
+  conceptCodings(codeableConcept).find((c) => c.code)?.code;
+
+const hasReference = (value: unknown): boolean => {
+  const ref = toRecord(value);
+  return !!ref && typeof ref.reference === 'string' && ref.reference.length > 0;
+};
+
+const makeIssue = (
+  severity: FHIRIssueSeverity,
+  code: string,
+  field: string,
+  message: string,
+): FHIRResourceIssue => ({ severity, code, field, message });
+
+/** Returns the first RxNorm coding of a MedicationRequest's `medicationCodeableConcept`, if any. */
+export function extractRxNormCoding(resource: Record<string, unknown>): FHIRCoding | undefined {
+  return conceptCodings(resource.medicationCodeableConcept).find((c) => c.system === RXNORM_SYSTEM && c.code);
+}
+
+/** Returns the first UNII coding of an AllergyIntolerance's `code`, if any. */
+export function extractUniiCoding(resource: Record<string, unknown>): FHIRCoding | undefined {
+  return conceptCodings(resource.code).find((c) => c.system === UNII_SYSTEM && c.code);
+}
+
+/**
+ * Validates an HL7 FHIR R4 MedicationRequest: the required `status`, `intent`,
+ * `medication[x]`, and `subject`, and that a coded medication maps to RxNorm.
+ * Time O(k) in codings; space O(1).
+ */
+export function validateMedicationRequest(resource: Record<string, unknown>): FHIRResourceValidation {
+  const issues: FHIRResourceIssue[] = [];
+
+  if (resource.resourceType !== 'MedicationRequest') {
+    issues.push(
+      makeIssue('error', 'resourceType.mismatch', 'resourceType',
+        `Expected resourceType "MedicationRequest", got "${String(resource.resourceType)}"`),
+    );
+  }
+
+  const status = resource.status;
+  if (typeof status !== 'string') {
+    issues.push(makeIssue('error', 'status.missing', 'status', 'MedicationRequest.status is required (1..1)'));
+  } else if (!MEDICATIONREQUEST_STATUS.has(status)) {
+    issues.push(makeIssue('error', 'status.invalid', 'status', `Invalid status "${status}"`));
+  }
+
+  const intent = resource.intent;
+  if (typeof intent !== 'string') {
+    issues.push(makeIssue('error', 'intent.missing', 'intent', 'MedicationRequest.intent is required (1..1)'));
+  } else if (!MEDICATIONREQUEST_INTENT.has(intent)) {
+    issues.push(makeIssue('error', 'intent.invalid', 'intent', `Invalid intent "${intent}"`));
+  }
+
+  const codeableMedication = toRecord(resource.medicationCodeableConcept);
+  const referenceMedication = hasReference(resource.medicationReference);
+  if (!codeableMedication && !referenceMedication) {
+    issues.push(
+      makeIssue('error', 'medication.missing', 'medication[x]',
+        'MedicationRequest requires medicationCodeableConcept or medicationReference (1..1)'),
+    );
+  } else if (codeableMedication) {
+    const codings = conceptCodings(codeableMedication);
+    if (codings.length > 0 && !codings.some((c) => c.system === RXNORM_SYSTEM && c.code)) {
+      issues.push(
+        makeIssue('warning', 'medication.non-rxnorm', 'medicationCodeableConcept.coding',
+          `medicationCodeableConcept has no RxNorm coding (${RXNORM_SYSTEM})`),
+      );
+    }
+  }
+
+  if (!hasReference(resource.subject)) {
+    issues.push(makeIssue('error', 'subject.missing', 'subject', 'MedicationRequest.subject.reference is required (1..1)'));
+  }
+
+  return { resourceType: 'MedicationRequest', valid: !issues.some((i) => i.severity === 'error'), issues };
+}
+
+/**
+ * Validates an HL7 FHIR R4 AllergyIntolerance: the required `patient`, the
+ * status value sets and their inter-dependency (clinicalStatus is forbidden
+ * when verificationStatus is `entered-in-error`, otherwise required), the
+ * type/category/criticality value sets, and UNII coding on a coded substance.
+ * Time O(k); space O(1).
+ */
+export function validateAllergyIntolerance(resource: Record<string, unknown>): FHIRResourceValidation {
+  const issues: FHIRResourceIssue[] = [];
+
+  if (resource.resourceType !== 'AllergyIntolerance') {
+    issues.push(
+      makeIssue('error', 'resourceType.mismatch', 'resourceType',
+        `Expected resourceType "AllergyIntolerance", got "${String(resource.resourceType)}"`),
+    );
+  }
+
+  if (!hasReference(resource.patient)) {
+    issues.push(makeIssue('error', 'patient.missing', 'patient', 'AllergyIntolerance.patient.reference is required (1..1)'));
+  }
+
+  const clinical = statusCode(resource.clinicalStatus);
+  if (clinical !== undefined && !ALLERGY_CLINICAL_STATUS.has(clinical)) {
+    issues.push(makeIssue('error', 'clinicalStatus.invalid', 'clinicalStatus', `Invalid clinicalStatus "${clinical}"`));
+  }
+
+  const verification = statusCode(resource.verificationStatus);
+  if (verification !== undefined && !ALLERGY_VERIFICATION_STATUS.has(verification)) {
+    issues.push(makeIssue('error', 'verificationStatus.invalid', 'verificationStatus', `Invalid verificationStatus "${verification}"`));
+  }
+
+  // FHIR R4 invariants ait-1/ait-2 on clinicalStatus vs verificationStatus.
+  const hasClinical = toRecord(resource.clinicalStatus) !== null;
+  if (verification === 'entered-in-error') {
+    if (hasClinical) {
+      issues.push(
+        makeIssue('error', 'clinicalStatus.forbidden', 'clinicalStatus',
+          'clinicalStatus SHALL NOT be present when verificationStatus is "entered-in-error"'),
+      );
+    }
+  } else if (!hasClinical) {
+    issues.push(
+      makeIssue('error', 'clinicalStatus.required', 'clinicalStatus',
+        'clinicalStatus SHALL be present unless verificationStatus is "entered-in-error"'),
+    );
+  }
+
+  const type = resource.type;
+  if (typeof type === 'string' && !ALLERGY_TYPE.has(type)) {
+    issues.push(makeIssue('error', 'type.invalid', 'type', `Invalid type "${type}" (expected allergy | intolerance)`));
+  }
+
+  const categories = Array.isArray(resource.category) ? resource.category : [];
+  for (const category of categories) {
+    if (typeof category === 'string' && !ALLERGY_CATEGORY.has(category)) {
+      issues.push(makeIssue('error', 'category.invalid', 'category', `Invalid category "${category}"`));
+    }
+  }
+
+  const criticality = resource.criticality;
+  if (typeof criticality === 'string' && !ALLERGY_CRITICALITY.has(criticality)) {
+    issues.push(makeIssue('error', 'criticality.invalid', 'criticality', `Invalid criticality "${criticality}"`));
+  }
+
+  // code is optional (0..1); when coded, prefer UNII for substances or RxNorm for medications.
+  const codeCodings = conceptCodings(resource.code);
+  if (
+    codeCodings.length > 0 &&
+    !codeCodings.some((c) => (c.system === UNII_SYSTEM || c.system === RXNORM_SYSTEM) && c.code)
+  ) {
+    issues.push(
+      makeIssue('warning', 'code.non-standard-system', 'code.coding',
+        `AllergyIntolerance.code has no UNII (${UNII_SYSTEM}) or RxNorm coding`),
+    );
+  }
+
+  return { resourceType: 'AllergyIntolerance', valid: !issues.some((i) => i.severity === 'error'), issues };
+}
