@@ -128,17 +128,68 @@ export const shareRecord = (recordId: string, providerAddress: string) =>
 
 // Doctors & Slots
 
+export type DoctorFeeCurrency = 'XLM' | 'USD';
+
+export interface DoctorSearchFilters {
+  specialty?: string;
+  languages?: string[];
+  maxFee?: number;
+  currency?: DoctorFeeCurrency;
+}
+
 /**
- * Fetch the list of doctors, optionally filtered by specialty.
- * @param specialty - Optional specialty filter.
+ * Deterministically serializes doctor search criteria into HTTP query params.
+ * Accepts either a legacy specialty string or a structured {@link DoctorSearchFilters} object.
+ *
+ * Time: O(K log K) where K is the number of selected languages (canonical sort & dedup).
+ * Space: O(K) for deduplicated language values and output query object.
+ */
+export function serializeDoctorSearchParams(
+  filters?: string | DoctorSearchFilters,
+): Record<string, string | number> {
+  if (!filters) return {};
+
+  if (typeof filters === 'string') {
+    const trimmed = filters.trim();
+    return trimmed && trimmed.toLowerCase() !== 'all' ? { specialty: trimmed } : {};
+  }
+
+  const params: Record<string, string | number> = {};
+
+  const specialty = filters.specialty?.trim();
+  if (specialty && specialty.toLowerCase() !== 'all') {
+    params.specialty = specialty;
+  }
+
+  if (Array.isArray(filters.languages) && filters.languages.length > 0) {
+    const uniqueLanguages = Array.from(
+      new Set(filters.languages.map((lang) => lang.trim()).filter(Boolean)),
+    ).sort((a, b) => a.localeCompare(b));
+    if (uniqueLanguages.length > 0) {
+      params.languages = uniqueLanguages.join(',');
+    }
+  }
+
+  if (typeof filters.maxFee === 'number' && Number.isFinite(filters.maxFee) && filters.maxFee >= 0) {
+    params.maxFee = filters.maxFee;
+    params.currency = filters.currency === 'USD' ? 'USD' : 'XLM';
+  }
+
+  return params;
+}
+
+/**
+ * Fetch the list of doctors, optionally filtered by specialty, languages, and max fee.
+ * Backwards-compatible with passing a specialty string as the first argument.
+ * @param filters - Optional specialty string or {@link DoctorSearchFilters}.
  * @param signal - Optional {@link AbortSignal} to cancel the request.
  * @returns Array of {@link Doctor}.
  * @throws {ApiError} On network failure or non-2xx response.
  */
-export const fetchDoctors = (specialty?: string, signal?: AbortSignal) =>
+export const fetchDoctors = (filters?: string | DoctorSearchFilters, signal?: AbortSignal) =>
   api
     .get<Doctor[]>('/doctors', {
-      params: specialty ? { specialty } : {},
+      params: serializeDoctorSearchParams(filters),
       ...(signal ? { signal } : {}),
     })
     .then((r) => r.data);
@@ -331,6 +382,57 @@ export const bulkUpdateStaff = (
   staffIds: string[],
   action: 'activate' | 'deactivate' | 'remove',
 ) => api.post('/hospital/staff/bulk', { hospitalAddress, staffIds, action }).then((r) => r.data);
+
+export interface HospitalStaffMember extends StaffMember {
+  email?: string;
+  licenseExpiry?: string;
+}
+
+export interface StaffInviteEntry {
+  identifier: string;
+  identifierType: 'email' | 'stellar_key';
+  role: StaffMember['role'];
+  department: string;
+}
+
+export interface BulkStaffInviteResult {
+  invited: number;
+  failed: number;
+  errors?: Array<{ identifier: string; message: string }>;
+  staff?: HospitalStaffMember[];
+}
+
+export interface RevokeAffiliationResult {
+  staffId: string;
+  revoked: boolean;
+  revokedAt: string;
+}
+
+/**
+ * Batch-invite hospital staff members by email address or Stellar Ed25519 public key (SEP-23 `G…`).
+ * @param hospitalAddress - Hospital's Stellar wallet address.
+ * @param invitations - Validated list of invite entries with role and department assignments.
+ * @returns {@link BulkStaffInviteResult}.
+ * @throws {ApiError} On network failure or non-2xx response.
+ */
+export const bulkInviteStaff = (hospitalAddress: string, invitations: StaffInviteEntry[]) =>
+  api
+    .post<BulkStaffInviteResult>('/hospital/staff/invite', { hospitalAddress, invitations })
+    .then((r) => r.data);
+
+/**
+ * Revoke a staff member's affiliation with the hospital in one click.
+ * @param hospitalAddress - Hospital's Stellar wallet address.
+ * @param staffId - Unique ID of the staff member whose affiliation is revoked.
+ * @returns {@link RevokeAffiliationResult}.
+ * @throws {ApiError} On network failure or non-2xx response.
+ */
+export const revokeStaffAffiliation = (hospitalAddress: string, staffId: string) =>
+  api
+    .post<RevokeAffiliationResult>(`/hospital/staff/${encodeURIComponent(staffId)}/revoke`, {
+      hospitalAddress,
+    })
+    .then((r) => r.data);
 
 /**
  * Bulk import medical records for a patient.
