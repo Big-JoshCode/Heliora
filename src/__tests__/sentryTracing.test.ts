@@ -148,6 +148,37 @@ describe('PII and secret scrubbing', () => {
       extra: { diagnosis: REDACTED, step: 'submit' },
     });
   });
+
+  it('scrubs ICD-10 codes, contract IDs, DOBs, and nested PHI values', () => {
+    const contractId = 'C' + 'A'.repeat(55);
+
+    const out = scrubData({
+      patient: {
+        profile: { firstName: 'Jane', lastName: 'Doe', dob: '1990-01-15' },
+        diagnosis: 'E11.9',
+        record: { notes: 'follow up', icd10: 'J45.909' },
+      },
+      meta: { contractId, seen: '2024/06/30' },
+    });
+
+    expect(out).toEqual({
+      patient: {
+        profile: { firstName: REDACTED, lastName: REDACTED, dob: REDACTED },
+        diagnosis: REDACTED,
+        record: { notes: REDACTED, icd10: REDACTED },
+      },
+      meta: { contractId: REDACTED, seen: '[date-redacted]' },
+    });
+
+    const text = `seed=${'S' + 'A'.repeat(55)} contract=${contractId} code=E11.9 dob=1990-01-15 token=Bearer secret123`;
+    const scrubbed = scrubString(text);
+    expect(scrubbed).toContain('[stellar-secret]');
+    expect(scrubbed).toContain('[stellar-contract-id]');
+    expect(scrubbed).toContain('[icd10-redacted]');
+    expect(scrubbed).toContain('[date-redacted]');
+    expect(scrubbed).toContain('Bearer [Redacted]');
+    expect(scrubbed).not.toContain(contractId);
+  });
 });
 
 describe('sampling', () => {

@@ -117,13 +117,20 @@ const SENSITIVE_KEY =
 const VALUE_PATTERNS: Array<[RegExp, string]> = [
   // Stellar secret seeds (S… base32, 56 chars).
   [/\bS[A-Z2-7]{55}\b/g, '[stellar-secret]'],
-  // Stellar account and contract addresses.
-  [/\b[GC][A-Z2-7]{55}\b/g, '[stellar-address]'],
+  // Stellar contract IDs (C… base32, 56 chars).
+  [/\bC[A-Z2-7]{55}\b/g, '[stellar-contract-id]'],
+  // Stellar account addresses (G… / M… base32, 56 chars).
+  [/\b[GM][A-Z2-7]{55}\b/g, '[stellar-address]'],
   // Bearer tokens and JWTs.
   [/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [Redacted]'],
   [/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g, '[jwt]'],
   // Email addresses.
   [/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[email]'],
+  // ISO / common DOB-like date values (YYYY-MM-DD, YYYY/MM/DD, DD/MM/YYYY, MM-DD-YYYY).
+  [/\b\d{4}[/-]\d{2}[/-]\d{2}\b/g, '[date-redacted]'],
+  [/\b\d{2}[/-]\d{2}[/-]\d{4}\b/g, '[date-redacted]'],
+  // ICD-10 codes (e.g. E11.9, J45.909, S72.001A, A00).
+  [/\b[A-TV-Z]\d[0-9A-TV-Z](?:\.[A-Z0-9]{1,4})?\b/g, '[icd10-redacted]'],
   // Long base64 blobs such as transaction envelopes or ciphertext.
   [/\b[A-Za-z0-9+/]{120,}={0,2}/g, '[blob]'],
 ];

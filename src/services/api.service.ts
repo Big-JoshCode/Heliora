@@ -16,12 +16,25 @@ const api = axios.create({
   headers: { 'Content-Type': 'application/json' },
 });
 
-// Implement retry-with-backoff for transient network failures
+// Implement retry-with-backoff for transient network failures.
+// For 429 responses, respect Retry-After when present and fall back to exponential backoff.
 axiosRetry(api, {
   retries: 3,
-  retryDelay: axiosRetry.exponentialDelay,
+  retryDelay: (retryCount, error) => {
+    const retryAfterMs = parseRetryAfterHeader(error.response?.headers?.['retry-after'] as string | undefined);
+    if (retryAfterMs !== null) return retryAfterMs;
+    return axiosRetry.exponentialDelay(retryCount, error);
+  },
   retryCondition: (error) => {
-    return axiosRetry.isNetworkOrIdempotentRequestError(error) || (error.response ? error.response.status >= 500 : false);
+    const status = error.response?.status;
+    if (status === 429) {
+      const method = (error.config?.method || 'get').toLowerCase();
+      return ['get', 'head', 'options'].includes(method);
+    }
+    return (
+      axiosRetry.isNetworkOrIdempotentRequestError(error) ||
+      (status !== undefined && status >= 500)
+    );
   },
 });
 
@@ -31,11 +44,27 @@ export interface ApiError {
   status: number;
   code: string;
   data: unknown;
+  /** Milliseconds to wait before retrying, when provided by a 429 response. */
+  retryAfterMs?: number;
+}
+
+/** Parses an HTTP Retry-After header value (seconds or HTTP-date) into milliseconds. */
+export function parseRetryAfterHeader(value: string | number | undefined | null): number | null {
+  if (value === undefined || value === null || value === '') return null;
+  const seconds = typeof value === 'number' ? value : Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1000);
+  const dateMs = Date.parse(String(value));
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    return delta > 0 ? delta : 0;
+  }
+  return null;
 }
 
 // Normalize error responses into a consistent shape.
 // SEP-38/SEP-10 anchors report errors as `{ error }` rather than `{ message }`.
 const normalizeError = (error: AxiosError<{ message?: string; error?: string }>) => {
+  const retryAfterMs = parseRetryAfterHeader(error.response?.headers?.['retry-after'] as string | undefined);
   const normalizedError: ApiError = {
     message:
       error.response?.data?.message ||
@@ -45,6 +74,7 @@ const normalizeError = (error: AxiosError<{ message?: string; error?: string }>)
     status: error.response?.status || 500,
     code: error.code || 'UNKNOWN_ERROR',
     data: error.response?.data || null,
+    ...(retryAfterMs !== null ? { retryAfterMs } : {}),
   };
   return Promise.reject(normalizedError);
 };

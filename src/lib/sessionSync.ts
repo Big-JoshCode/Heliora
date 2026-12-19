@@ -7,9 +7,10 @@ export interface SessionEvent {
   data?: Record<string, unknown>;
 }
 
-const INACTIVITY_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes
+export const INACTIVITY_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes
 let channel: BroadcastChannel | null = null;
 let inactivityTimer: NodeJS.Timeout | null = null;
+let lastActivityAt = Date.now();
 
 export const sessionSync = {
   initialize(onEvent: (event: SessionEvent) => void) {
@@ -30,6 +31,7 @@ export const sessionSync = {
 
   resetInactivityTimer(onEvent: (event: SessionEvent) => void) {
     if (inactivityTimer) clearTimeout(inactivityTimer);
+    lastActivityAt = Date.now();
 
     inactivityTimer = setTimeout(() => {
       this.broadcastSessionTimeout();
@@ -38,6 +40,10 @@ export const sessionSync = {
         timestamp: Date.now(),
       });
     }, INACTIVITY_TIMEOUT_MS);
+  },
+
+  getLastActivityAt() {
+    return lastActivityAt;
   },
 
   broadcastLogout(walletAddress?: string) {

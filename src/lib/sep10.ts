@@ -22,6 +22,34 @@ export interface AnchorEndpoints {
 /** Refresh the token this many seconds before its `exp`, so it never expires mid-request. */
 const TOKEN_EXPIRY_SKEW_SECONDS = 60;
 
+export class RateLimitError extends Error {
+  retryAfterMs: number;
+  constructor(retryAfterMs: number, message = 'Rate limited. Please wait before retrying.') {
+    super(message);
+    this.name = 'RateLimitError';
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+/** Parses Retry-After header (seconds or HTTP-date) into milliseconds. */
+export function parseRetryAfter(value: unknown): number | null {
+  if (value === undefined || value === null || value === '') return null;
+  const seconds = typeof value === 'number' ? value : Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1000);
+  const dateMs = Date.parse(String(value));
+  if (Number.isFinite(dateMs)) return Math.max(0, dateMs - Date.now());
+  return null;
+}
+
+function backoffDelayMs(attempt: number, retryAfterMs: number | null): number {
+  const base = Math.min(1000 * 2 ** Math.max(0, attempt - 1), 8000);
+  return Math.max(base, retryAfterMs ?? 0);
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 const anchorCache = new Map<string, Promise<AnchorEndpoints>>();
 // Kept in memory only: a SEP-10 JWT is a bearer credential and is never persisted.
 const tokenCache = new Map<string, { token: string; exp: number }>();
@@ -82,10 +110,33 @@ export async function getSep10Token(
   const cached = tokenCache.get(cacheKey);
   if (cached && cached.exp - TOKEN_EXPIRY_SKEW_SECONDS > Date.now() / 1000) return cached.token;
 
-  const { data: challenge } = await axios.get<{ transaction: string; network_passphrase?: string }>(
-    anchor.webAuthEndpoint,
-    { params: { account, home_domain: anchor.homeDomain } },
-  );
+  const maxAttempts = 3;
+  let challenge: { transaction: string; network_passphrase?: string } | null = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await axios.get<{ transaction: string; network_passphrase?: string }>(
+        anchor.webAuthEndpoint,
+        { params: { account, home_domain: anchor.homeDomain } },
+      );
+      challenge = res.data;
+      break;
+    } catch (err) {
+      const status = axios.isAxiosError(err) ? err.response?.status : undefined;
+      const retryAfterMs = axios.isAxiosError(err)
+        ? parseRetryAfter(err.response?.headers?.['retry-after'])
+        : null;
+      if (status === 429 && attempt < maxAttempts) {
+        await sleep(backoffDelayMs(attempt, retryAfterMs));
+        continue;
+      }
+      if (status === 429) {
+        throw new RateLimitError(retryAfterMs ?? backoffDelayMs(attempt, null));
+      }
+      throw err;
+    }
+  }
+  if (!challenge) throw new Error('SEP-10: challenge request failed.');
+
   if (challenge.network_passphrase && challenge.network_passphrase !== STELLAR_CONFIG.passphrase) {
     throw new Error('SEP-10: the anchor challenge is for a different Stellar network.');
   }
@@ -98,12 +149,34 @@ export async function getSep10Token(
     account,
     sign,
   );
-  const { data } = await axios.post<{ token: string }>(anchor.webAuthEndpoint, {
-    transaction: signed,
-  });
 
-  tokenCache.set(cacheKey, { token: data.token, exp: jwtExpiry(data.token) });
-  return data.token;
+  let token: string | null = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const { data } = await axios.post<{ token: string }>(anchor.webAuthEndpoint, {
+        transaction: signed,
+      });
+      token = data.token;
+      break;
+    } catch (err) {
+      const status = axios.isAxiosError(err) ? err.response?.status : undefined;
+      const retryAfterMs = axios.isAxiosError(err)
+        ? parseRetryAfter(err.response?.headers?.['retry-after'])
+        : null;
+      if (status === 429 && attempt < maxAttempts) {
+        await sleep(backoffDelayMs(attempt, retryAfterMs));
+        continue;
+      }
+      if (status === 429) {
+        throw new RateLimitError(retryAfterMs ?? backoffDelayMs(attempt, null));
+      }
+      throw err;
+    }
+  }
+  if (!token) throw new Error('SEP-10: token request failed.');
+
+  tokenCache.set(cacheKey, { token, exp: jwtExpiry(token) });
+  return token;
 }
 
 export interface StrictChallengeOptions {

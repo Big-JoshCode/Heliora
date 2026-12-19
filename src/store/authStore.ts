@@ -179,12 +179,19 @@ interface AuthState {
   roleTrustLevel: 'verified' | 'unverified' | 'tampered';
   /** Result of the last anti-phishing shield check. Never persisted: it is re-checked on every login. */
   shieldStatus: ShieldVerificationStatus | null;
+  /** Timestamp (ms) of the last tracked user activity. Used for idle session lock. */
+  lastActivityAt: number | null;
+  /** True when the session is idle-locked and requires re-authentication. */
+  isLocked: boolean;
   setWalletAddress: (address: string | null) => void;
   setRole: (role: UserRole | null, signature?: string) => void;
   setIsLoading: (loading: boolean) => void;
   setRoleSignature: (signature: string | null) => void;
   setRoleTrustLevel: (level: 'verified' | 'unverified' | 'tampered') => void;
   setShieldStatus: (status: ShieldVerificationStatus | null) => void;
+  setLastActivityAt: (timestamp: number) => void;
+  lockSession: () => void;
+  unlockSession: () => void;
   clearAuth: () => void;
 }
 
@@ -198,6 +205,8 @@ export const useAuthStore = create<AuthState>()(
         roleSignature: null,
         roleTrustLevel: 'unverified',
         shieldStatus: null,
+        lastActivityAt: null,
+        isLocked: false,
         setWalletAddress: (address) =>
           set(
             (state) => {
@@ -247,6 +256,31 @@ export const useAuthStore = create<AuthState>()(
             false,
             'auth/setShieldStatus',
           ),
+        setLastActivityAt: (timestamp) =>
+          set(
+            (state) => {
+              state.lastActivityAt = timestamp;
+            },
+            false,
+            'auth/setLastActivityAt',
+          ),
+        lockSession: () =>
+          set(
+            (state) => {
+              state.isLocked = true;
+            },
+            false,
+            'auth/lockSession',
+          ),
+        unlockSession: () =>
+          set(
+            (state) => {
+              state.isLocked = false;
+              state.lastActivityAt = Date.now();
+            },
+            false,
+            'auth/unlockSession',
+          ),
         clearAuth: () =>
           set(
             (state) => {
@@ -256,6 +290,8 @@ export const useAuthStore = create<AuthState>()(
               state.roleSignature = null;
               state.roleTrustLevel = 'unverified';
               state.shieldStatus = null;
+              state.lastActivityAt = null;
+              state.isLocked = false;
             },
             false,
             'auth/clearAuth',
