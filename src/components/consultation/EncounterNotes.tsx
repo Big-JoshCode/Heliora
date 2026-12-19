@@ -26,6 +26,7 @@ import {
   type SoapSection,
 } from '@/lib/soapNotes';
 import type { EncounterNote } from '@/types';
+import { sanitizeText } from '@/lib/svgSanitizer';
 
 interface Props {
   appointmentId: string;
@@ -164,10 +165,18 @@ export default function EncounterNotes({
       if (cancelled) return;
       const remote = existing ?? null;
       const remoteVersion = remote?.updatedAt ?? null;
+      const sanitizeSection = (section: string) => sanitizeText(section ?? '');
       if (draft?.dirty && !isSoapNoteEmpty(draft.note)) {
         const sameAsRemote = remote && remote.content.trim() === serializeSoapNote(draft.note).trim();
         if (sameAsRemote) {
-          setNote(parseSoapNote(remote.content));
+          const parsed = parseSoapNote(remote.content);
+          setNote({
+            ...EMPTY_SOAP_NOTE,
+            subjective: sanitizeSection(parsed.subjective),
+            objective: sanitizeSection(parsed.objective),
+            assessment: sanitizeSection(parsed.assessment),
+            plan: sanitizeSection(parsed.plan),
+          });
           baseRef.current = remoteVersion;
           setRemoteSavedAt(remoteVersion);
           setStatus('synced');
@@ -185,7 +194,14 @@ export default function EncounterNotes({
           }
         }
       } else if (remote?.content) {
-        setNote(parseSoapNote(remote.content));
+        const parsed = parseSoapNote(remote.content);
+        setNote({
+          ...EMPTY_SOAP_NOTE,
+          subjective: sanitizeSection(parsed.subjective),
+          objective: sanitizeSection(parsed.objective),
+          assessment: sanitizeSection(parsed.assessment),
+          plan: sanitizeSection(parsed.plan),
+        });
         baseRef.current = remoteVersion;
         setRemoteSavedAt(remoteVersion);
         setStatus('synced');
@@ -201,14 +217,21 @@ export default function EncounterNotes({
   useEffect(() => {
     if (!ready || !initialDraftContent || !isSoapNoteEmpty(noteRef.current)) return;
     const parsed = parseSoapNote(initialDraftContent);
-    setNote(parsed);
-    noteRef.current = parsed;
+    const sanitized = {
+      subjective: sanitizeText(parsed.subjective ?? ''),
+      objective: sanitizeText(parsed.objective ?? ''),
+      assessment: sanitizeText(parsed.assessment ?? ''),
+      plan: sanitizeText(parsed.plan ?? ''),
+    };
+    setNote(sanitized);
+    noteRef.current = sanitized;
     setStatus('unsaved');
-    schedulerRef.current?.schedule(serializeSoapNote(parsed));
+    schedulerRef.current?.schedule(serializeSoapNote(sanitized));
   }, [ready, initialDraftContent]);
 
   function handleChange(section: SoapSection, value: string) {
-    const next = { ...noteRef.current, [section]: value };
+    const sanitized = sanitizeText(value);
+    const next = { ...noteRef.current, [section]: sanitized };
     noteRef.current = next;
     setNote(next);
     if (!conflictRef.current) setStatus('unsaved');
@@ -223,9 +246,15 @@ export default function EncounterNotes({
     if (!conflict) return;
     const parsed = parseSoapNote(conflict.content);
     schedulerRef.current?.cancel();
-    noteRef.current = parsed;
+    const sanitized = {
+      subjective: sanitizeText(parsed.subjective ?? ''),
+      objective: sanitizeText(parsed.objective ?? ''),
+      assessment: sanitizeText(parsed.assessment ?? ''),
+      plan: sanitizeText(parsed.plan ?? ''),
+    };
+    noteRef.current = sanitized;
     baseRef.current = conflict.updatedAt;
-    setNote(parsed);
+    setNote(sanitized);
     setRemoteSavedAt(conflict.updatedAt);
     setConflict(null);
     setRestoredDraft(false);
