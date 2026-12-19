@@ -94,6 +94,7 @@ const TEXT_CONFIG: Config = {
   USE_PROFILES: {},
   FORBID_TAGS: ['script', 'foreignObject', 'style', 'iframe', 'object', 'embed'],
   FORBID_CONTENTS: ['script', 'foreignObject', 'style'],
+  FORBID_ATTR: ['id', 'name'],
   KEEP_CONTENT: true,
   SANITIZE_DOM: true,
   RETURN_DOM: false,

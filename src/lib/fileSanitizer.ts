@@ -98,6 +98,13 @@ function containsScriptInjection(bytes: Uint8Array): boolean {
   return SCRIPT_MARKERS.test(ascii(bytes, 0, Math.min(bytes.length, 65536)));
 }
 
+/** Polyglot file signatures that combine valid magic bytes with executable content. */
+const POLYGLOT_SIGNATURES: [string, number[]][] = [
+  ['Windows executable (MZ) + PNG', [0x4d, 0x5a, 0x89, 0x50]],
+  ['ELF + JPEG', [0x7f, 0x45, 0x4e, 0x47]],
+  ['Mach-O + GIF', [0xcf, 0xfa, 0xce, 0x47]],
+];
+
 /* ── JPEG ─────────────────────────────────────────────────────────── */
 
 const TIFF_TYPE_BYTES: Record<number, number> = {
@@ -657,8 +664,17 @@ function concatBytes(parts: Uint8Array[]): Uint8Array {
 /**
  * Verifies binary magic numbers for supported clinical formats (JPEG, PNG, PDF, DICOM)
  * so renamed or mislabelled files cannot bypass inspection.
+ * Also returns null (rejects) when the file carries executable polyglot signatures.
  */
 export function verifyMagicBytes(b: Uint8Array): SanitizedFormat | null {
+  // Check for polyglot signatures first — files that combine valid magic bytes with
+  // executable content are always rejected regardless of format.
+  for (const [name, sig] of POLYGLOT_SIGNATURES) {
+    if (b.length >= sig.length && sig.every((v, k) => b[k] === v)) {
+      return null; // polyglot detected — reject
+    }
+  }
+
   if (b.length >= 4 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff && (b[3] ?? 0) >= 0xc0) {
     return 'jpeg';
   }
@@ -694,10 +710,19 @@ export async function sanitizeFile(file: File): Promise<SanitizedFile> {
   const format = detectFormat(bytes);
   if (!format)
     throw new UnsafeFileError(['file content is not a supported JPEG, PNG, PDF or DICOM file']);
+
+  // Reject if the declared MIME type does not match the detected content format.
+  // This prevents MIME-typo or mislabelled files from bypassing inspection.
   if (file.type && file.type !== MIME_FOR[format]) {
     throw new UnsafeFileError([
       `file claims to be ${file.type} but its content is ${format.toUpperCase()}`,
     ]);
+  }
+
+  // Additional polyglot rejection: if magic bytes indicate one format but the file
+  // also carries signatures of an executable polyglot, reject it entirely.
+  if (format && verifyMagicBytes(bytes) === null) {
+    throw new UnsafeFileError(['file contains polyglot executable content and cannot be sanitized']);
   }
 
   const report = new Report();

@@ -5,6 +5,7 @@ import type { MedicalRecord } from '@/types';
 import RecordIpfsStatus from './RecordIpfsStatus';
 import DicomViewer from './DicomViewer';
 import { useWalletStore } from '@/store/useWalletStore';
+import { sanitizeText } from '@/lib/svgSanitizer';
 import {
   createMemoryKeyProvider,
   createRecordVersionStore,
@@ -278,7 +279,7 @@ export default function RecordDetailDrawer({ record, onClose, versionStore }: Pr
                   <div className="col-span-2">
                     <dt className="text-xs font-medium text-slate-400">Clinical Notes</dt>
                     <dd className="mt-0.5 text-xs text-slate-800 whitespace-pre-wrap bg-white p-3 rounded-lg border border-slate-200 leading-relaxed">
-                      {record.notes}
+                      {sanitizeText(record.notes)}
                     </dd>
                   </div>
                 )}

@@ -514,9 +514,7 @@ export async function computeVersionCid(payload: {
   return `bafk${hex.slice(0, 52)}`;
 }
 
-/**
- * Verifies monotonic version numbers, genesis parent pointer, CID linkage, and non-empty rationales.
- */
+/* ── Verify monotonic version numbers, genesis parent pointer, CID linkage, and non-empty rationales. */
 export function verifyVersionChain(history: RecordVersionEntry[]): VersionChainVerification {
   const errors: string[] = [];
 
