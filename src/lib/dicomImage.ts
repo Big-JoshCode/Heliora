@@ -481,6 +481,84 @@ export function createDicomCanvasRenderer(): DicomCanvasRenderer {
   return new DicomCanvasRenderer();
 }
 
+/* ── HIPAA Safe Harbor de-identification verification (#277) ──────────── */
+
+/**
+ * DICOM attributes that carry HIPAA Safe Harbor identifiers. A de-identified
+ * file must not retain a value in any of these (the scrubber in
+ * `src/lib/fileSanitizer.ts` blanks them in place). Keyed by `ggggeeee`.
+ */
+export const HIPAA_SAFE_HARBOR_DICOM_TAGS: Record<string, string> = {
+  '00100010': 'PatientName',
+  '00100020': 'PatientID',
+  '00100021': 'IssuerOfPatientID',
+  '00100030': 'PatientBirthDate',
+  '00100032': 'PatientBirthTime',
+  '00101000': 'OtherPatientIDs',
+  '00101001': 'OtherPatientNames',
+  '00101040': 'PatientAddress',
+  '00102154': 'PatientTelephoneNumbers',
+  '00080050': 'AccessionNumber',
+  '00080080': 'InstitutionName',
+  '00080081': 'InstitutionAddress',
+  '00080090': 'ReferringPhysicianName',
+  '00081050': 'PerformingPhysicianName',
+  '00081070': 'OperatorsName',
+  '00181000': 'DeviceSerialNumber',
+};
+
+/**
+ * Clinically significant attributes that MUST survive de-identification; they
+ * carry no patient identity and are needed to interpret the pixels.
+ */
+export const PRESERVED_CLINICAL_DICOM_TAGS: Record<string, string> = {
+  '00180050': 'SliceThickness',
+  '00280030': 'PixelSpacing',
+  '00280010': 'Rows',
+  '00280011': 'Columns',
+  '00281052': 'RescaleIntercept',
+  '00281053': 'RescaleSlope',
+  '00080060': 'Modality',
+};
+
+export interface DeIdentificationReport {
+  /** True when no HIPAA Safe Harbor attribute retains a value. */
+  deIdentified: boolean;
+  /** Safe Harbor attributes that still carry a value (empty when fully de-identified). */
+  residualIdentifiers: Array<{ tag: string; name: string; value: string | number }>;
+  /** Clinical attributes found intact in the file. */
+  preservedClinical: Array<{ tag: string; name: string; value: string | number }>;
+}
+
+const hasValue = (value: string | number): boolean =>
+  typeof value === 'number' ? Number.isFinite(value) : value.trim().length > 0;
+
+/**
+ * Audits whether a DICOM buffer has been de-identified: confirms no HIPAA Safe
+ * Harbor attribute retains a value, and reports which clinical attributes are
+ * preserved. Reads the real (non-redacted) values so residual identifiers are
+ * detectable. Time O(t) in the number of header elements; space O(t).
+ */
+export function verifyDeIdentification(buf: ArrayBuffer): DeIdentificationReport {
+  const tags = parseDicomTags(buf, { includePatientMetadata: true });
+  const residualIdentifiers: DeIdentificationReport['residualIdentifiers'] = [];
+  const preservedClinical: DeIdentificationReport['preservedClinical'] = [];
+
+  for (const tag of tags) {
+    const identityName = HIPAA_SAFE_HARBOR_DICOM_TAGS[tag.tag];
+    if (identityName && hasValue(tag.value)) {
+      residualIdentifiers.push({ tag: tag.tag, name: identityName, value: tag.value });
+      continue;
+    }
+    const clinicalName = PRESERVED_CLINICAL_DICOM_TAGS[tag.tag];
+    if (clinicalName && hasValue(tag.value)) {
+      preservedClinical.push({ tag: tag.tag, name: clinicalName, value: tag.value });
+    }
+  }
+
+  return { deIdentified: residualIdentifiers.length === 0, residualIdentifiers, preservedClinical };
+}
+
 /** Renders a single DICOM frame onto an HTMLCanvasElement with window/level and invert support. */
 export function renderDicomToCanvas(
   canvas: HTMLCanvasElement,
