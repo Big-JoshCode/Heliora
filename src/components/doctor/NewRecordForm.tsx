@@ -17,6 +17,7 @@ import {
   createPrescriptionClaimToken,
 } from '@/lib/timeBoundAccess';
 import PrescriptionPresets, { type PrescriptionPreset } from './PrescriptionPresets';
+import SoapTemplateSelector from './SoapTemplateSelector';
 import {
   enqueueClinicalRecord,
   listClinicalOutbox,
@@ -29,9 +30,17 @@ interface Props {
   patientAddress: string;
   onSuccess: () => void;
   patientAllergies?: string[];
+  patientAge?: number | string;
+  patientName?: string;
 }
 
-export default function NewRecordForm({ patientAddress, onSuccess, patientAllergies = [] }: Props) {
+export default function NewRecordForm({
+  patientAddress,
+  onSuccess,
+  patientAllergies = [],
+  patientAge,
+  patientName,
+}: Props) {
   const { publicKey } = useWalletStore();
   const queryClient = useQueryClient();
   const [form, setForm] = useState({
@@ -386,6 +395,13 @@ export default function NewRecordForm({ patientAddress, onSuccess, patientAllerg
     },
   });
 
+  function applySoapTemplate(renderedSoap: string) {
+    setForm((current) => ({
+      ...current,
+      notes: current.notes.trim() ? `${current.notes}\n\n${renderedSoap}` : renderedSoap,
+    }));
+  }
+
   return (
     <form
       onSubmit={(e) => {
@@ -726,6 +742,16 @@ export default function NewRecordForm({ patientAddress, onSuccess, patientAllerg
           <label className="block text-xs font-medium text-text-2">Notes & Clinical Observations</label>
           <span className="text-2xs text-text-3 font-mono">Type .htn, .dm2, .amox, .asthma, .fu to expand clinical macros</span>
         </div>
+        <SoapTemplateSelector
+          onInsert={applySoapTemplate}
+          ownerKey={publicKey}
+          variables={{
+            patient_age: patientAge,
+            patient_name: patientName,
+            patient_address: patientAddress,
+            diagnosis: form.diagnosis,
+          }}
+        />
         <textarea
           rows={3}
           value={form.notes}
