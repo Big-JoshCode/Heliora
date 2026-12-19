@@ -1,8 +1,12 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import { ShieldCheck, X } from 'lucide-react';
+import { ShieldCheck, Trash2, X } from 'lucide-react';
+import { useRouter } from 'next/navigation';
 import { WebAuthnManager, type StoredCredential } from '@/lib/auth/WebAuthnManager';
+import { purgeLocalData } from '@/lib/encryptedLocalStore';
+import { useAuthStore } from '@/store/authStore';
+import { useWalletStore } from '@/store/useWalletStore';
 
 interface SecuritySettingsModalProps {
   open: boolean;
@@ -24,10 +28,14 @@ export default function SecuritySettingsModal({
   userName = 'patient@heliora.local',
   userDisplayName = 'Heliora User',
 }: SecuritySettingsModalProps) {
+  const router = useRouter();
+  const clearAuth = useAuthStore((s) => s.clearAuth);
+  const disconnect = useWalletStore((s) => s.disconnect);
   const [credentials, setCredentials] = useState<StoredCredential[]>(
     () => WebAuthnManager.getStoredCredentials(),
   );
   const [busy, setBusy] = useState(false);
+  const [purging, setPurging] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
@@ -59,6 +67,27 @@ export default function SecuritySettingsModal({
       setError(err instanceof Error ? err.message : 'Failed to register hardware key.');
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handlePurgeLocalData() {
+    const confirmed = window.confirm(
+      'Purge all local Heliora data from this device? This removes local records, keys, and session data and cannot be undone.',
+    );
+    if (!confirmed) return;
+
+    setPurging(true);
+    setError('');
+    setSuccess('');
+    try {
+      await purgeLocalData();
+      clearAuth();
+      disconnect();
+      onClose();
+      router.replace('/login');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to purge local data.');
+      setPurging(false);
     }
   }
 
@@ -145,6 +174,27 @@ export default function SecuritySettingsModal({
               </div>
             ))
           )}
+        </div>
+
+        <div
+          className="mt-5 rounded-[10px] p-4"
+          style={{ background: 'rgba(239,68,68,0.06)', border: '1px solid rgba(239,68,68,0.18)' }}
+        >
+          <p className="text-xs font-semibold text-text-1">Purge local data</p>
+          <p className="mt-1 text-xs text-text-3">
+            Deletes local IndexedDB databases, local/session storage, service worker registrations, and
+            cached data on this device, then signs you out.
+          </p>
+          <button
+            type="button"
+            onClick={handlePurgeLocalData}
+            disabled={purging}
+            className="mt-3 inline-flex items-center gap-2 rounded-[9px] px-3.5 py-2 text-xs font-medium text-red-300 disabled:opacity-50"
+            style={{ background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.25)' }}
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            {purging ? 'Purging local data…' : 'Purge Local Data'}
+          </button>
         </div>
       </div>
     </div>

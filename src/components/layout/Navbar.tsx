@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useState } from 'react';
 import { Activity, Menu, X } from 'lucide-react';
+import AntiPhishingBadge from '@/components/auth/AntiPhishingBadge';
 
 const navLinks = [
   { href: '/#features', label: 'Features' },
@@ -60,6 +61,7 @@ export default function Navbar() {
 
         {/* Desktop CTA */}
         <div className="hidden md:flex items-center gap-3">
+          <AntiPhishingBadge />
           <div
             className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium"
             style={{
