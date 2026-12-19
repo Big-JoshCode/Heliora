@@ -112,7 +112,7 @@ export function getTracePropagationTargets(
 export const REDACTED = '[Redacted]';
 
 const SENSITIVE_KEY =
-  /pass(word|phrase)?|secret|private.?key|secret.?key|seed|mnemonic|recovery|shard|token|authori[sz]ation|cookie|signature|signed.?(tx|xdr|envelope)|envelope.?xdr|^xdr$|ciphertext|plaintext|ssn|social.?security|dob|birth|diagnos|icd|notes?$|symptom|prescri|medication|allerg|treatment|clinical|intake|questionnaire|transcri|dictation|record.?content|^content$|patient.?name|full.?name|first.?name|last.?name|^name$|email|phone|address|insurance|policy.?number|license/i;
+  /pass(word|phrase)?|secret|private.?key|secret.?key|seed|mnemonic|recovery|shard|token|authori[sz]ation|cookie|signature|signed.?(tx|xdr|envelope)|envelope.?xdr|^xdr$|ciphertext|plaintext|ssn|social.?security|dob|birth|diagnos|icd|notes?$|symptom|prescri|medication|allerg|treatment|clinical|intake|questionnaire|transcri|dictation|record.?content|^content$|patient.?name|full.?name|first.?name|last.?name|^name$|email|phone|address|insurance|policy.?number|license|contract.?id/i;
 
 const VALUE_PATTERNS: Array<[RegExp, string]> = [
   // Stellar secret seeds (S… base32, 56 chars).

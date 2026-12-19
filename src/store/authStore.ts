@@ -15,6 +15,8 @@ export const authStateSchema = z.object({
   walletAddress: z.string().nullable(),
   role: userRoleSchema.nullable(),
   roleSignature: z.string().nullable(),
+  // Optional so auth saved before the idle lock existed still validates.
+  isLocked: z.boolean().optional(),
 });
 
 const walletStateSchema = z.object({
@@ -304,6 +306,8 @@ export const useAuthStore = create<AuthState>()(
           walletAddress: state.walletAddress,
           role: state.role,
           roleSignature: state.roleSignature,
+          // Persist the idle lock, or a page reload would restore an unlocked session.
+          isLocked: state.isLocked,
         }),
         merge: (persistedState, currentState) => {
           const result = authStateSchema.safeParse(persistedState);

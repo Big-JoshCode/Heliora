@@ -85,3 +85,34 @@ describe('session auto-lock', () => {
     expect(useAuthStore.getState().lastActivityAt).toBe(new Date('2026-01-01T00:20:00Z').getTime());
   });
 });
+
+describe('session lock persistence', () => {
+  // A reload is fresh in-memory state followed by rehydration from storage.
+  // setState persists immediately, so the saved value is restored before rehydrating.
+  async function reloadFrom(saved: string) {
+    useAuthStore.setState({ walletAddress: null, role: null, isLocked: false });
+    window.localStorage.setItem('heliora-auth', saved);
+    await useAuthStore.persist.rehydrate();
+  }
+
+  it('stays locked after a page reload (store rehydration)', async () => {
+    window.localStorage.clear();
+    useAuthStore.setState({ walletAddress: 'GTEST', role: 'PATIENT', roleSignature: null, isLocked: false });
+    useAuthStore.getState().lockSession();
+
+    const saved = window.localStorage.getItem('heliora-auth') ?? '{}';
+    expect(JSON.parse(saved).state?.isLocked).toBe(true);
+
+    await reloadFrom(saved);
+    expect(useAuthStore.getState().isLocked).toBe(true);
+    expect(useAuthStore.getState().walletAddress).toBe('GTEST');
+  });
+
+  it('loads auth saved before isLocked existed', async () => {
+    await reloadFrom(
+      JSON.stringify({ state: { walletAddress: 'GOLD', role: 'DOCTOR', roleSignature: null }, version: 0 }),
+    );
+    expect(useAuthStore.getState().walletAddress).toBe('GOLD');
+    expect(useAuthStore.getState().isLocked).toBe(false);
+  });
+});
