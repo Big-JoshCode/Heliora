@@ -794,7 +794,7 @@ export default function NewRecordForm({
                         : 'bg-amber-500 text-white'
                     }`}
                   >
-                    {conflict.type === 'allergy_conflict' ? 'Allergy Conflict' : `${conflict.severity} Risk`}
+                    {conflict.type === 'allergy_conflict' ? 'Allergy Conflict' : `${conflict.severity === 'severe' ? 'Major' : conflict.severity === 'moderate' ? 'Moderate' : 'Minor'} Risk`}
                   </span>
                 </div>
                 <p className="text-slate-700">{conflict.description}</p>
