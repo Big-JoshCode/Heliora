@@ -612,3 +612,35 @@ export async function downloadConsentReceiptPDF(
   URL.revokeObjectURL(url);
 }
 
+
+/* ── Offline PDF cache (#350) ────────────────────────────────────── */
+
+/** Minimal cache contract (see `RecordPdfBinaryCache` in `offlineRecordCache.ts`). */
+export interface OfflinePdfStore {
+  get(patientAddress: string, recordId: string): Promise<Uint8Array | null>;
+  put(patientAddress: string, recordId: string, pdf: Uint8Array): Promise<void>;
+}
+
+/**
+ * Renders `record` to a PDF while online and stores the bytes in the encrypted
+ * local cache, so the drawer can show it later with no network access.
+ */
+export async function cacheRecordPdfForOffline(
+  record: MedicalRecord,
+  options: PDFGenerationOptions,
+  store: OfflinePdfStore,
+  generate: (records: MedicalRecord[], options: PDFGenerationOptions) => Promise<Uint8Array> = generateMedicalPDF,
+): Promise<Uint8Array> {
+  const pdf = await generate([record], options);
+  await store.put(options.patientAddress || record.patientAddress, record.id, pdf);
+  return pdf;
+}
+
+/** Reads a record's cached PDF bytes; never generates or fetches anything. */
+export function loadOfflineRecordPdf(
+  record: MedicalRecord,
+  patientAddress: string,
+  store: OfflinePdfStore,
+): Promise<Uint8Array | null> {
+  return store.get(patientAddress || record.patientAddress, record.id);
+}

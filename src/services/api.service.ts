@@ -4,6 +4,17 @@ import { globalRateLimiter, globalCircuitBreaker, type TransactionSigner } from 
 import type { MedicalRecord, ShareToken, Doctor, TimeSlot, Appointment, NewRecordPayload, EncryptedRecord, StaffMember, PatientAdmission, HospitalMetrics, ComplianceReport, BulkRecordImportRow, BulkImportResponse, EncounterNote, AvailabilityBufferConfig, Sep38Asset, Sep38InfoAsset, Sep38IndicativePrice, Sep38QuoteRequest, Sep38FirmQuote, AppointmentAttendance, SignedDisputeAttestation, SubsidyTier, EligibilityCommitments, RecordIpfsStorage, RecordKeyMaterial, RoleVerificationApplication, RoleVerificationDecisionPayload, RoleVerificationDecisionResult, NotificationDispatch, DoctorScheduleSettings, BulkSlotPublishResult, SlotConflict } from '@/types';
 import type { EnvelopeHeader, EnvelopeRecipient } from '@/lib/crypto';
 import { globalNullifierTracker } from '@/lib/zkEligibility';
+import {
+  RecordBundleIntegrityError,
+  applyRecordBundleDelta,
+  createRecordBundleState,
+  destroyPatientMasterKeys,
+  purgeOwnerLocalSlots,
+  type KeyStoreEraser,
+  type RecordBundleCache,
+  type RecordBundleDelta,
+  type RecordBundleState,
+} from '@/lib/encryptedLocalStore';
 
 /**
  * Shared axios instance for all API calls.
@@ -115,6 +126,78 @@ export const fetchRecordsPaginated = (patientAddress: string, cursor?: string, l
       params: { patientAddress, cursor, limit },
     })
     .then((r) => r.data);
+
+/**
+ * Fetch the changes to a patient's record bundle since `sinceTimestamp` (#349).
+ * @param patientAddress - Patient's wallet address.
+ * @param sinceTimestamp - `syncedAt` of the local bundle; `null` asks for the whole bundle as a patch.
+ * @returns RFC 6902 patch plus the server's post-patch Merkle root.
+ * @throws {ApiError} On network failure or non-2xx response.
+ */
+export const fetchRecordBundleDelta = (patientAddress: string, sinceTimestamp: string | null) =>
+  api
+    .get<RecordBundleDelta>('/records/delta', {
+      params: { patientAddress, ...(sinceTimestamp ? { since: sinceTimestamp } : {}) },
+    })
+    .then((r) => r.data);
+
+export interface RecordBundleSyncResult {
+  state: RecordBundleState;
+  /** `delta` when the patch applied and verified; `full` when the bundle was rebuilt. */
+  mode: 'delta' | 'full';
+  /** Why a delta was rejected before falling back to a full download. */
+  fallbackReason?: RecordBundleIntegrityError['reason'];
+}
+
+export interface RecordBundleSyncDeps {
+  cache: RecordBundleCache;
+  fetchDelta?: typeof fetchRecordBundleDelta;
+  fetchAll?: (patientAddress: string) => Promise<MedicalRecord[]>;
+}
+
+/**
+ * Brings the encrypted local record bundle up to date with one delta request (#349).
+ *
+ * The delta is applied to a copy and only persisted if the patched bundle hashes to
+ * the server's Merkle root. If the local copy has drifted (base root mismatch, an
+ * operation that does not apply, or a root mismatch after patching), the bundle is
+ * rebuilt from a full download, which must itself match the same root.
+ */
+export async function syncRecordBundle(
+  patientAddress: string,
+  deps: RecordBundleSyncDeps,
+): Promise<RecordBundleSyncResult> {
+  const { cache } = deps;
+  const fetchDelta = deps.fetchDelta ?? fetchRecordBundleDelta;
+  const fetchAll = deps.fetchAll ?? fetchRecords;
+
+  let current: RecordBundleState | null = null;
+  try {
+    current = await cache.load(patientAddress);
+  } catch {
+    current = null; // Unreadable cache: start over from an empty bundle.
+  }
+  const delta = await fetchDelta(patientAddress, current?.syncedAt ?? null);
+
+  try {
+    const state = await applyRecordBundleDelta(current ?? (await createRecordBundleState([], null)), delta);
+    await cache.save(patientAddress, state);
+    return { state, mode: 'delta' };
+  } catch (err) {
+    if (!(err instanceof RecordBundleIntegrityError)) throw err;
+    const rebuilt = await createRecordBundleState(await fetchAll(patientAddress), delta.until);
+    if (rebuilt.merkleRoot !== delta.merkleRoot) {
+      throw new RecordBundleIntegrityError(
+        'The full record download does not match the server Merkle root.',
+        'root-mismatch',
+        delta.merkleRoot,
+        rebuilt.merkleRoot,
+      );
+    }
+    await cache.save(patientAddress, rebuilt);
+    return { state: rebuilt, mode: 'full', fallbackReason: err.reason };
+  }
+}
 
 /**
  * Share a medical record with another provider.
@@ -240,13 +323,23 @@ export const fetchSlots = (doctorId: string) =>
 export const fetchAppointments = (address: string, role: 'patient' | 'doctor') =>
   api.get<Appointment[]>('/appointments', { params: { address, role } }).then((r) => r.data);
 
+/** Header carrying the deterministic appointment idempotency key (#351). */
+export const IDEMPOTENCY_KEY_HEADER = 'Idempotency-Key';
+
 /**
  * Create a new appointment.
- * @param payload - Appointment fields, excluding server-assigned `id`, `status`, and `txHash`.
+ * @param payload - Appointment fields, excluding server-assigned `id` and `status`.
+ *   `txHash` may be set when the fee was already paid on-chain.
+ * @param options.idempotencyKey - Key from `deriveAppointmentIdempotencyKey`. Sent as
+ *   `Idempotency-Key`, so axios-retry's automatic POST retries and manual retries after a
+ *   dropped connection return the original appointment instead of creating a duplicate.
  * @returns The created {@link Appointment}.
  * @throws {ApiError} On network failure or non-2xx response.
  */
-export const createAppointment = (payload: Omit<Appointment, 'id' | 'status' | 'txHash'>) => {
+export const createAppointment = (
+  payload: Omit<Appointment, 'id' | 'status' | 'txHash'> & { txHash?: string | undefined },
+  options?: { idempotencyKey?: string },
+) => {
   if (payload.eligibilityProofs && payload.eligibilityProofs.length > 0) {
     for (const proof of payload.eligibilityProofs) {
       if (proof.nullifier) {
@@ -262,7 +355,12 @@ export const createAppointment = (payload: Omit<Appointment, 'id' | 'status' | '
       }
     }
   }
-  return api.post<Appointment>('/appointments', payload).then((r) => {
+  const request = options?.idempotencyKey
+    ? api.post<Appointment>('/appointments', payload, {
+        headers: { [IDEMPOTENCY_KEY_HEADER]: options.idempotencyKey },
+      })
+    : api.post<Appointment>('/appointments', payload);
+  return request.then((r) => {
     if (payload.eligibilityProofs) {
       for (const proof of payload.eligibilityProofs) {
         if (proof.nullifier) {
@@ -589,6 +687,22 @@ export const fetchRecordIpfsStorage = (recordId: string) =>
   api.get<RecordIpfsStorage>(`/records/${recordId}/ipfs`).then((r) => r.data);
 
 /**
+ * Unpin a record's ciphertext from the IPFS pinning service (#367).
+ * Unpinning stops Heliora's pinning node from serving the CID; copies other nodes
+ * cached may survive, which is why erasure also destroys the decryption keys.
+ * @throws {ApiError} On network failure or non-2xx response (404 is treated as already unpinned by callers).
+ */
+export const unpinRecordFromIpfs = (recordId: string) =>
+  api.delete(`/records/${recordId}/ipfs`).then(() => undefined);
+
+/**
+ * Destroy the escrowed AES key material the backend stores for a record (#367).
+ * @throws {ApiError} On network failure or non-2xx response.
+ */
+export const destroyRecordKeyMaterial = (recordId: string) =>
+  api.delete(`/records/${recordId}/key`).then(() => undefined);
+
+/**
  * Fetch the AES-256-GCM key and IV stored for a record at upload.
  * @param recordId - Record ID.
  * @returns {@link RecordKeyMaterial}.
@@ -897,4 +1011,149 @@ export async function claimInsurancePayout(
 ) {
   const { claimClaimableBalance } = await import('@/lib/claimableBalance');
   return claimClaimableBalance(balanceId, claimantAddress, signer);
+}
+
+/* ── GDPR "Right to be Forgotten" purge protocol (#367) ─────────── */
+
+export type ErasureStep = 'list-records' | 'unpin' | 'destroy-key-escrow' | 'local-slots' | 'offline-snapshots' | 'master-keys';
+
+export interface ErasureFailure {
+  step: ErasureStep;
+  recordId?: string;
+  message: string;
+}
+
+export interface RightToBeForgottenReceipt {
+  patientAddress: string;
+  startedAt: string;
+  completedAt: string;
+  recordIds: string[];
+  unpinnedRecordIds: string[];
+  keyEscrowDestroyedRecordIds: string[];
+  localSlotsRemoved: string[];
+  offlineSnapshotsRemoved: number;
+  masterKeysDestroyed: string[];
+  zeroizedBuffers: number;
+  failures: ErasureFailure[];
+  /** `true` only when every step succeeded. */
+  complete: boolean;
+}
+
+export interface RightToBeForgottenDeps {
+  listRecords?: (patientAddress: string) => Promise<Array<Pick<MedicalRecord, 'id'>>>;
+  unpinRecord?: (recordId: string) => Promise<void>;
+  destroyKeyEscrow?: (recordId: string) => Promise<void>;
+  storage?: () => Storage;
+  purgeOfflineSnapshots?: (patientAddress: string) => Promise<number>;
+  keyEraser?: KeyStoreEraser;
+  /** Raw key buffers the caller still holds (recovery key, unwrapped data keys) to overwrite. */
+  inMemoryKeyMaterial?: ReadonlyArray<ArrayBuffer | ArrayBufferView | null | undefined>;
+  now?: () => Date;
+}
+
+const errorMessage = (err: unknown) =>
+  (err as Partial<ApiError> | undefined)?.message ?? (err instanceof Error ? err.message : String(err));
+const isNotFound = (err: unknown) => (err as Partial<ApiError> | undefined)?.status === 404;
+
+/**
+ * Client-side GDPR Art. 17 erasure for one patient.
+ *
+ * 1. Lists the patient's records.
+ * 2. Unpins each record's ciphertext from IPFS and destroys the backend's escrowed
+ *    copy of its data key (404 counts as already gone).
+ * 3. Deletes every local encrypted slot and offline snapshot for the patient.
+ * 4. Cryptographic erasure: deletes the patient's master ECDH key pair from the device
+ *    key store and overwrites any raw key buffers passed in. With the master key and the
+ *    key escrow gone, ciphertexts already on-chain or cached by other IPFS nodes can no
+ *    longer be decrypted.
+ *
+ * Local erasure always runs, even when a remote step fails; failures are reported in
+ * the receipt (`complete: false`) so the caller can retry the remote steps.
+ */
+export async function executeRightToBeForgotten(
+  patientAddress: string,
+  deps: RightToBeForgottenDeps = {},
+): Promise<RightToBeForgottenReceipt> {
+  if (!patientAddress) throw new Error('A patient address is required for erasure.');
+  const now = deps.now ?? (() => new Date());
+  const listRecords = deps.listRecords ?? fetchRecords;
+  const unpinRecord = deps.unpinRecord ?? unpinRecordFromIpfs;
+  const destroyKeyEscrow = deps.destroyKeyEscrow ?? destroyRecordKeyMaterial;
+  const purgeOfflineSnapshots =
+    deps.purgeOfflineSnapshots ??
+    (async (address: string) => {
+      const { deleteRecordSnapshotsForPatient } = await import('@/lib/offlineRecordCache');
+      return deleteRecordSnapshotsForPatient(address);
+    });
+
+  const startedAt = now().toISOString();
+  const failures: ErasureFailure[] = [];
+  const unpinnedRecordIds: string[] = [];
+  const keyEscrowDestroyedRecordIds: string[] = [];
+
+  let recordIds: string[] = [];
+  try {
+    recordIds = Array.from(new Set((await listRecords(patientAddress)).map((r) => r.id)));
+  } catch (err) {
+    failures.push({ step: 'list-records', message: errorMessage(err) });
+  }
+
+  for (const recordId of recordIds) {
+    try {
+      await unpinRecord(recordId);
+      unpinnedRecordIds.push(recordId);
+    } catch (err) {
+      if (isNotFound(err)) unpinnedRecordIds.push(recordId);
+      else failures.push({ step: 'unpin', recordId, message: errorMessage(err) });
+    }
+    try {
+      await destroyKeyEscrow(recordId);
+      keyEscrowDestroyedRecordIds.push(recordId);
+    } catch (err) {
+      if (isNotFound(err)) keyEscrowDestroyedRecordIds.push(recordId);
+      else failures.push({ step: 'destroy-key-escrow', recordId, message: errorMessage(err) });
+    }
+  }
+
+  let localSlotsRemoved: string[] = [];
+  try {
+    localSlotsRemoved = purgeOwnerLocalSlots(patientAddress, deps.storage ? { storage: deps.storage } : undefined);
+  } catch (err) {
+    failures.push({ step: 'local-slots', message: errorMessage(err) });
+  }
+
+  let offlineSnapshotsRemoved = 0;
+  try {
+    offlineSnapshotsRemoved = await purgeOfflineSnapshots(patientAddress);
+  } catch (err) {
+    failures.push({ step: 'offline-snapshots', message: errorMessage(err) });
+  }
+
+  let masterKeysDestroyed: string[] = [];
+  let zeroizedBuffers = 0;
+  try {
+    const result = await destroyPatientMasterKeys(patientAddress, {
+      ...(deps.keyEraser ? { eraser: deps.keyEraser } : {}),
+      ...(deps.inMemoryKeyMaterial ? { inMemoryKeyMaterial: deps.inMemoryKeyMaterial } : {}),
+    });
+    masterKeysDestroyed = result.destroyed;
+    zeroizedBuffers = result.zeroizedBuffers;
+  } catch (err) {
+    failures.push({ step: 'master-keys', message: errorMessage(err) });
+  }
+
+  return {
+    patientAddress,
+    startedAt,
+    completedAt: now().toISOString(),
+    recordIds,
+    unpinnedRecordIds,
+    keyEscrowDestroyedRecordIds,
+    localSlotsRemoved,
+    offlineSnapshotsRemoved,
+    masterKeysDestroyed,
+    zeroizedBuffers,
+    failures,
+    complete: failures.length === 0,
+  };
 }

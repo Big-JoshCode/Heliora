@@ -1536,3 +1536,95 @@ export async function executeAtomicAppointmentCheckout(
     },
   );
 }
+
+/* ─── Idempotent appointment submission (#351) ─────────────────────── */
+
+export interface AppointmentIdempotencyInput {
+  /** Patient's Stellar public key (G…). */
+  patientKey: string;
+  /** Slot being booked. */
+  slotId: string;
+  /** Appointment date; an ISO datetime is reduced to its UTC `YYYY-MM-DD`. */
+  date: string;
+}
+
+const IDEMPOTENCY_DOMAIN = 'heliora:appointment:v1';
+
+function normalizeIdempotencyDate(date: string): string {
+  const trimmed = date.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new Error(`Invalid appointment date "${date}" for idempotency key.`);
+  }
+  return parsed.toISOString().slice(0, 10);
+}
+
+/**
+ * Deterministic idempotency key: hex `SHA-256(domain ‖ patientKey ‖ slotId ‖ date)`.
+ *
+ * The same patient booking the same slot on the same day always gets the same
+ * key, so a submission retried after a dropped connection is recognised as the
+ * original one by the backend (`Idempotency-Key` header) and on-chain (hash memo).
+ * Fields are length-prefixed so `("ab","c")` and `("a","bc")` cannot collide.
+ */
+export function deriveAppointmentIdempotencyKey(input: AppointmentIdempotencyInput): string {
+  const patientKey = input.patientKey?.trim();
+  const slotId = input.slotId?.trim();
+  if (!patientKey) throw new Error('A patient key is required for the idempotency key.');
+  if (!slotId) throw new Error('A slot id is required for the idempotency key.');
+  const date = normalizeIdempotencyDate(input.date ?? '');
+  const canonical = [IDEMPOTENCY_DOMAIN, patientKey, slotId, date]
+    .map((part) => `${Buffer.byteLength(part, 'utf8')}:${part}`)
+    .join('|');
+  return sha256(Buffer.from(canonical, 'utf8')).toString('hex');
+}
+
+/** Hash memo carrying the 32-byte idempotency key on the payment transaction. */
+export function createIdempotencyMemo(idempotencyKey: string): Memo {
+  if (!/^[0-9a-f]{64}$/i.test(idempotencyKey)) {
+    throw new Error('Idempotency key must be a 64-character hex SHA-256 digest.');
+  }
+  return Memo.hash(idempotencyKey.toLowerCase());
+}
+
+/** Subset of Horizon's transaction record used to find an earlier payment. */
+export interface HorizonTransactionLike {
+  hash: string;
+  successful?: boolean;
+  memo_type?: string;
+  memo?: string;
+}
+
+/** Minimal Horizon surface for {@link findTransactionByIdempotencyMemo}. */
+export interface IdempotencyHorizonServer {
+  transactions(): {
+    forAccount(accountId: string): {
+      order(direction: 'asc' | 'desc'): {
+        limit(n: number): { call(): Promise<{ records: HorizonTransactionLike[] }> };
+      };
+    };
+  };
+}
+
+/**
+ * Looks through the patient's most recent transactions for a successful one whose
+ * hash memo equals `idempotencyKey`. Used before paying so that a payment which
+ * reached the ledger before the connection dropped is never sent a second time.
+ *
+ * @returns the transaction hash, or `null` when no such payment exists.
+ */
+export async function findTransactionByIdempotencyMemo(
+  server: IdempotencyHorizonServer,
+  accountId: string,
+  idempotencyKey: string,
+  lookback = 50,
+): Promise<string | null> {
+  const wanted = idempotencyKey.toLowerCase();
+  const page = await server.transactions().forAccount(accountId).order('desc').limit(lookback).call();
+  for (const tx of page.records) {
+    if (tx.successful === false || tx.memo_type !== 'hash' || !tx.memo) continue;
+    if (Buffer.from(tx.memo, 'base64').toString('hex') === wanted) return tx.hash;
+  }
+  return null;
+}

@@ -1,5 +1,3 @@
-/* eslint-disable no-math-random -- cryptographically secure random used below */
-//
 // Math.random is intentionally banned in this file. Use crypto.getRandomValues
 // instead for all cryptographic randomness. See: https://owasp.org/www-project-cryptographic-coding-standards/
 /**
@@ -18,10 +16,11 @@
 
 import { Buffer } from 'buffer';
 import type { MedicalRecord } from '@/types';
+import { applyJsonPatch, type JsonPatchOperation } from './jsonPatch';
+import { zeroMemory } from './zeroMemory';
 
 const ENVELOPE_VERSION = 1;
 const IV_BYTES = 12;
-const SALT_BYTES = 32;
 const AES_GCM = { name: 'AES-GCM', length: 256 } as const;
 
 /** Supplies the AES-GCM key used for one namespace. */
@@ -617,4 +616,325 @@ export function createRecordVersionStore(options?: {
       encryptedStore.clear(slotKey(owner, recordId));
     },
   };
+}
+
+/* ── Record Bundle Delta Synchronization (#349) ──────────────────── */
+
+/**
+ * Patch document for a patient's record bundle. Records are keyed by id, so a
+ * delta addresses `/records/<id>/notes` and stays valid regardless of list order.
+ */
+export interface RecordBundleDocument {
+  records: Record<string, MedicalRecord>;
+}
+
+export interface RecordBundleState extends RecordBundleDocument {
+  /** Server timestamp the state is current to; sent as `since` on the next delta query. */
+  syncedAt: string | null;
+  /** Hex Merkle root of `records` (see {@link computeRecordBundleMerkleRoot}). */
+  merkleRoot: string;
+}
+
+/** Response of `GET /records/delta`. */
+export interface RecordBundleDelta {
+  /** The `since` timestamp the delta was computed from (`null` = from an empty bundle). */
+  since: string | null;
+  /** Server timestamp this delta brings the bundle up to. */
+  until: string;
+  /** Optional root the server expects the client to have before patching. */
+  baseMerkleRoot?: string;
+  /** RFC 6902 operations against a {@link RecordBundleDocument}. */
+  patch: JsonPatchOperation[];
+  /** Merkle root of the bundle after the patch, computed by the server. */
+  merkleRoot: string;
+}
+
+export type RecordBundleIntegrityReason = 'base-root-mismatch' | 'patch-failed' | 'root-mismatch';
+
+export class RecordBundleIntegrityError extends EncryptedStoreError {
+  constructor(
+    message: string,
+    readonly reason: RecordBundleIntegrityReason,
+    readonly expectedRoot?: string,
+    readonly actualRoot?: string,
+  ) {
+    super(message);
+    this.name = 'RecordBundleIntegrityError';
+  }
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((v) => canonicalJson(v === undefined ? null : v)).join(',')}]`;
+  const entries = Object.keys(value as Record<string, unknown>)
+    .filter((key) => (value as Record<string, unknown>)[key] !== undefined)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`);
+  return `{${entries.join(',')}}`;
+}
+
+async function sha256Bytes(...parts: Uint8Array[]): Promise<Uint8Array> {
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const joined = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    joined.set(part, offset);
+    offset += part.length;
+  }
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', joined));
+}
+
+const toHexString = (bytes: Uint8Array) =>
+  Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+
+/**
+ * Merkle root of a record bundle, shared with the backend:
+ * - leaves are the records sorted by `id`, each `SHA-256(0x00 ‖ canonicalJSON(record))`
+ *   (keys sorted, `undefined` fields omitted);
+ * - internal nodes are `SHA-256(0x01 ‖ left ‖ right)`; an odd node is promoted
+ *   unchanged, as in `merkleAudit.ts` (RFC 6962 domain separation);
+ * - the empty bundle's root is `SHA-256("")`.
+ *
+ * Time: O(n log n) for the sort plus O(n) hashes.
+ */
+export async function computeRecordBundleMerkleRoot(
+  records: Record<string, MedicalRecord> | MedicalRecord[],
+): Promise<string> {
+  const list = Array.isArray(records) ? records : Object.values(records);
+  if (list.length === 0) return toHexString(await sha256Bytes(new Uint8Array(0)));
+
+  const encoder = new TextEncoder();
+  const sorted = [...list].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  let layer = await Promise.all(
+    sorted.map((record) => sha256Bytes(new Uint8Array([0x00]), encoder.encode(canonicalJson(record)))),
+  );
+  while (layer.length > 1) {
+    const next: Uint8Array[] = [];
+    for (let i = 0; i < layer.length; i += 2) {
+      const right = layer[i + 1];
+      next.push(right ? await sha256Bytes(new Uint8Array([0x01]), layer[i]!, right) : layer[i]!);
+    }
+    layer = next;
+  }
+  return toHexString(layer[0]!);
+}
+
+/** Builds a bundle state from a full record list (used for the first sync and for recovery). */
+export async function createRecordBundleState(
+  records: MedicalRecord[],
+  syncedAt: string | null,
+): Promise<RecordBundleState> {
+  const byId: Record<string, MedicalRecord> = {};
+  for (const record of records) byId[record.id] = record;
+  return { records: byId, syncedAt, merkleRoot: await computeRecordBundleMerkleRoot(byId) };
+}
+
+/**
+ * Applies a delta to `state` and verifies the result before returning it.
+ * Pure: `state` is not modified, and nothing is returned unless the patched
+ * bundle hashes to exactly `delta.merkleRoot`.
+ */
+export async function applyRecordBundleDelta(
+  state: RecordBundleState,
+  delta: RecordBundleDelta,
+): Promise<RecordBundleState> {
+  if (delta.baseMerkleRoot && delta.baseMerkleRoot !== state.merkleRoot) {
+    throw new RecordBundleIntegrityError(
+      'The local record bundle is not the version this delta was computed from.',
+      'base-root-mismatch',
+      delta.baseMerkleRoot,
+      state.merkleRoot,
+    );
+  }
+
+  let patched: RecordBundleDocument;
+  try {
+    patched = applyJsonPatch<RecordBundleDocument>({ records: state.records }, delta.patch);
+  } catch (err) {
+    throw new RecordBundleIntegrityError(
+      `The record delta could not be applied: ${err instanceof Error ? err.message : String(err)}`,
+      'patch-failed',
+    );
+  }
+  if (!patched || typeof patched.records !== 'object' || patched.records === null || Array.isArray(patched.records)) {
+    throw new RecordBundleIntegrityError('The record delta produced an invalid bundle.', 'patch-failed');
+  }
+
+  const merkleRoot = await computeRecordBundleMerkleRoot(patched.records);
+  if (merkleRoot !== delta.merkleRoot) {
+    throw new RecordBundleIntegrityError(
+      'The patched record bundle does not match the server Merkle root.',
+      'root-mismatch',
+      delta.merkleRoot,
+      merkleRoot,
+    );
+  }
+  return { records: patched.records, syncedAt: delta.until, merkleRoot };
+}
+
+export interface RecordBundleCache {
+  load(owner: string): Promise<RecordBundleState | null>;
+  save(owner: string, state: RecordBundleState): Promise<void>;
+  clear(owner: string): void;
+  /** Loads the bundle (or an empty one), applies and verifies `delta`, then persists it. */
+  applyDelta(owner: string, delta: RecordBundleDelta): Promise<RecordBundleState>;
+}
+
+export const RECORD_BUNDLE_NAMESPACE = 'heliora-record-bundle';
+
+/** Encrypted, per-wallet cache of the patient's record bundle with verified delta application. */
+export function createRecordBundleCache(options?: {
+  namespace?: string;
+  keyProvider?: LocalKeyProvider;
+  storage?: () => Storage;
+}): RecordBundleCache {
+  const store = createEncryptedLocalStore<RecordBundleState>({
+    namespace: options?.namespace ?? RECORD_BUNDLE_NAMESPACE,
+    ...(options?.keyProvider !== undefined ? { keyProvider: options.keyProvider } : {}),
+    ...(options?.storage !== undefined ? { storage: options.storage } : {}),
+  });
+
+  return {
+    load: (owner) => store.load(owner),
+    save: (owner, state) => store.save(owner, state),
+    clear: (owner) => store.clear(owner),
+    async applyDelta(owner, delta) {
+      const current = (await store.load(owner)) ?? (await createRecordBundleState([], null));
+      const next = await applyRecordBundleDelta(current, delta);
+      await store.save(owner, next);
+      return next;
+    },
+  };
+}
+
+/* ── GDPR "Right to be Forgotten" local purge (#367) ─────────────── */
+
+/**
+ * Removes every encrypted slot that belongs to `owner` from `storage`.
+ *
+ * Slots are named `<namespace>:<owner>` or `<namespace>:<owner>:<suffix>` (for
+ * example the record version store's `heliora-record-versions:<owner>:<recordId>`),
+ * so a slot belongs to the owner when its second `:`-separated segment is exactly
+ * the owner. Other wallets' slots are left alone. Pass `namespaces` to limit the sweep.
+ *
+ * @returns the slot names that were removed.
+ */
+export function purgeOwnerLocalSlots(
+  owner: string,
+  options?: { storage?: () => Storage; namespaces?: readonly string[] },
+): string[] {
+  if (!owner) throw new EncryptedStoreError('An owner is required to purge local records.');
+  const storage = (options?.storage ?? (() => window.localStorage))();
+  // Namespaces never contain ":", so the owner is always the second segment.
+  const matches = (name: string) => {
+    const [namespace, slotOwner] = name.split(':');
+    if (!namespace || slotOwner !== owner) return false;
+    return options?.namespaces ? options.namespaces.includes(namespace) : true;
+  };
+
+  const doomed: string[] = [];
+  for (let i = 0; i < storage.length; i++) {
+    const name = storage.key(i);
+    if (name && matches(name)) doomed.push(name);
+  }
+  for (const name of doomed) {
+    // Overwrite before removing so the old ciphertext is not left in a reused page.
+    storage.setItem(name, '');
+    storage.removeItem(name);
+  }
+  return doomed;
+}
+
+/** Deletes one entry from an IndexedDB object store. Injected in tests. */
+export interface KeyStoreEraser {
+  /** Resolves `true` when an entry existed and was deleted. */
+  deleteEntry(dbName: string, storeName: string, key: string): Promise<boolean>;
+}
+
+export const indexedDbKeyStoreEraser: KeyStoreEraser = {
+  deleteEntry(dbName, storeName, key) {
+    return new Promise((resolve, reject) => {
+      if (typeof indexedDB === 'undefined') return resolve(false);
+      // No version: never create or upgrade a database just to erase from it.
+      const open = indexedDB.open(dbName);
+      let missing = false;
+      open.onupgradeneeded = () => {
+        // The database did not exist: abort so opening it does not create it.
+        missing = true;
+        open.transaction?.abort();
+      };
+      open.onerror = () => (missing ? resolve(false) : reject(open.error));
+      open.onsuccess = () => {
+        const db = open.result;
+        if (!db.objectStoreNames.contains(storeName)) {
+          db.close();
+          return resolve(false);
+        }
+        const tx = db.transaction(storeName, 'readwrite');
+        const store = tx.objectStore(storeName);
+        const existing = store.count(key);
+        existing.onsuccess = () => {
+          if (existing.result > 0) store.delete(key);
+        };
+        tx.oncomplete = () => {
+          db.close();
+          resolve(existing.result > 0);
+        };
+        tx.onabort = () => {
+          db.close();
+          reject(tx.error);
+        };
+      };
+    });
+  },
+};
+
+/**
+ * Where a patient's master decryption keys live on this device. The ECDH P-256
+ * key pair is the patient's master key: every record data key is wrapped to it,
+ * so once it is gone the on-chain/IPFS ciphertexts can no longer be decrypted.
+ */
+export const PATIENT_MASTER_KEY_LOCATIONS: ReadonlyArray<{ db: string; store: string }> = [
+  { db: 'heliora-envelope-keys', store: 'ecdh-p256' }, // src/lib/crypto.ts
+  { db: 'heliora-envelope-keys', store: 'recipient-keys' }, // src/lib/envelopeKeys.ts
+];
+
+export interface MasterKeyDestructionResult {
+  /** `db/store` locations an entry for the owner was deleted from. */
+  destroyed: string[];
+  /** Number of in-memory key buffers that were overwritten. */
+  zeroizedBuffers: number;
+}
+
+/**
+ * Cryptographic erasure of a patient's master decryption keys.
+ *
+ * Stored keys are non-extractable `CryptoKey` handles, so their bytes cannot be
+ * read or overwritten from script; deleting the handle from the key store is the
+ * strongest erasure the platform allows. Any raw key material the caller still
+ * holds (recovery keys, unwrapped data keys) is overwritten in place with
+ * random bytes and then zeros.
+ */
+export async function destroyPatientMasterKeys(
+  owner: string,
+  options?: {
+    eraser?: KeyStoreEraser;
+    locations?: ReadonlyArray<{ db: string; store: string }>;
+    inMemoryKeyMaterial?: ReadonlyArray<ArrayBuffer | ArrayBufferView | null | undefined>;
+  },
+): Promise<MasterKeyDestructionResult> {
+  if (!owner) throw new EncryptedStoreError('An owner is required to destroy master keys.');
+  const eraser = options?.eraser ?? indexedDbKeyStoreEraser;
+  const destroyed: string[] = [];
+  for (const { db, store } of options?.locations ?? PATIENT_MASTER_KEY_LOCATIONS) {
+    if (await eraser.deleteEntry(db, store, owner)) destroyed.push(`${db}/${store}`);
+  }
+
+  let zeroizedBuffers = 0;
+  for (const buffer of options?.inMemoryKeyMaterial ?? []) {
+    if (!buffer) continue;
+    zeroMemory(buffer);
+    zeroizedBuffers++;
+  }
+  return { destroyed, zeroizedBuffers };
 }
