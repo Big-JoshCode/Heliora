@@ -4,6 +4,10 @@ import { useState, useEffect, useMemo } from 'react';
 import type { MedicalRecord } from '@/types';
 import RecordIpfsStatus from './RecordIpfsStatus';
 import DicomViewer from './DicomViewer';
+import OfflinePdfViewer from './OfflinePdfViewer';
+import { cacheRecordPdfForOffline, loadOfflineRecordPdf } from '@/lib/medicalPdfGenerator';
+import { indexedDbRecordPdfCache, type RecordPdfBinaryCache } from '@/lib/offlineRecordCache';
+import type { PdfEngine } from '@/lib/offlinePdfViewer';
 import { useWalletStore } from '@/store/useWalletStore';
 import { sanitizeText } from '@/lib/svgSanitizer';
 import {
@@ -26,6 +30,7 @@ import {
   Columns2,
   AlignJustify,
   Link2,
+  FileDown,
 } from 'lucide-react';
 
 interface Props {
@@ -33,6 +38,10 @@ interface Props {
   onClose: () => void;
   /** Optional encrypted version store override (primarily for tests). */
   versionStore?: RecordVersionStore;
+  /** Encrypted PDF binary cache override (tests). */
+  pdfCache?: RecordPdfBinaryCache;
+  /** PDF.js engine override (tests). */
+  pdfEngine?: PdfEngine;
 }
 
 interface DiffSegment {
@@ -82,7 +91,13 @@ function getDefaultVersionStore(): RecordVersionStore {
   return defaultStoreSingleton;
 }
 
-export default function RecordDetailDrawer({ record, onClose, versionStore }: Props) {
+export default function RecordDetailDrawer({
+  record,
+  onClose,
+  versionStore,
+  pdfCache = indexedDbRecordPdfCache,
+  pdfEngine,
+}: Props) {
   const { publicKey } = useWalletStore();
   const store = useMemo(() => versionStore ?? getDefaultVersionStore(), [versionStore]);
   const owner = publicKey || record.patientAddress || 'local-patient';
@@ -98,6 +113,47 @@ export default function RecordDetailDrawer({ record, onClose, versionStore }: Pr
   const [rationale, setRationale] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // Offline PDF copy (#350): read from the encrypted local cache only.
+  const [cachedPdf, setCachedPdf] = useState<Uint8Array | null>(null);
+  const [showPdf, setShowPdf] = useState(false);
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const [pdfError, setPdfError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setCachedPdf(null);
+    setShowPdf(false);
+    loadOfflineRecordPdf(record, owner, pdfCache)
+      .then((bytes) => {
+        if (!cancelled) setCachedPdf(bytes);
+      })
+      .catch(() => {
+        // No IndexedDB or an unreadable entry: there is simply no offline copy.
+        if (!cancelled) setCachedPdf(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [owner, record, pdfCache]);
+
+  async function handleSavePdfOffline() {
+    setPdfBusy(true);
+    setPdfError(null);
+    try {
+      const bytes = await cacheRecordPdfForOffline(
+        record,
+        { patientName: owner, patientAddress: owner },
+        pdfCache,
+      );
+      setCachedPdf(bytes);
+      setShowPdf(true);
+    } catch (err) {
+      setPdfError(err instanceof Error ? err.message : 'The PDF could not be saved for offline use.');
+    } finally {
+      setPdfBusy(false);
+    }
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -285,6 +341,47 @@ export default function RecordDetailDrawer({ record, onClose, versionStore }: Pr
                 )}
                 <RecordIpfsStatus recordId={record.id} />
               </dl>
+
+              <section className="mt-4" aria-labelledby="offline-pdf-heading">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <h3 id="offline-pdf-heading" className="text-xs font-semibold text-slate-700">
+                    Offline PDF copy
+                  </h3>
+                  <div className="flex items-center gap-2">
+                    {cachedPdf && (
+                      <button
+                        type="button"
+                        onClick={() => setShowPdf((v) => !v)}
+                        aria-expanded={showPdf}
+                        className="rounded border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        {showPdf ? 'Hide PDF' : 'View offline PDF'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleSavePdfOffline()}
+                      disabled={pdfBusy}
+                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      <FileDown className="h-3.5 w-3.5" aria-hidden="true" />
+                      {pdfBusy ? 'Saving…' : cachedPdf ? 'Refresh offline copy' : 'Save PDF for offline viewing'}
+                    </button>
+                  </div>
+                </div>
+                {pdfError && (
+                  <p role="alert" className="mb-2 text-xs text-red-700">
+                    {pdfError}
+                  </p>
+                )}
+                {cachedPdf && showPdf && (
+                  <OfflinePdfViewer
+                    data={cachedPdf}
+                    title={`Record ${record.id} PDF`}
+                    {...(pdfEngine ? { engine: pdfEngine } : {})}
+                  />
+                )}
+              </section>
 
               {record.dicomUrl && (
                 <section className="mt-4">

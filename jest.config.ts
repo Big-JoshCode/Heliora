@@ -20,6 +20,8 @@ const config: Config = {
     '^@/lib/cryptoWorkerApi$': '<rootDir>/src/__mocks__/cryptoWorkerApi.ts',
     // zkWorkerFactory uses `import.meta.url`, which CommonJS Jest cannot parse.
     '^(\\./|@/lib/)zkWorkerFactory$': '<rootDir>/src/__mocks__/zkWorkerFactory.ts',
+    // pdfJsEngine resolves the PDF.js worker with `import.meta.url` as well.
+    '^(\\./|@/lib/)pdfJsEngine$': '<rootDir>/src/__mocks__/pdfJsEngine.ts',
     '^@/(.*)$': '<rootDir>/src/$1',
     // stub Next.js internals & CSS
     '^next/navigation$': '<rootDir>/src/__mocks__/next/navigation.ts',

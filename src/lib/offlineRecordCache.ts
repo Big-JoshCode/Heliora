@@ -301,3 +301,107 @@ export async function purgeOfflineRecordCache(): Promise<void> {
     store.clear();
   });
 }
+
+/**
+ * Deletes every offline snapshot (records and cached PDF binaries) stored for
+ * one patient, leaving other patients' snapshots in place (#367).
+ *
+ * @returns the number of snapshots removed.
+ */
+export async function deleteRecordSnapshotsForPatient(patientAddress: string): Promise<number> {
+  const db = await openSnapshotsDatabase();
+  return new Promise<number>((resolve, reject) => {
+    const tx = db.transaction(SNAPSHOTS_STORE, 'readwrite');
+    const cursorRequest = tx
+      .objectStore(SNAPSHOTS_STORE)
+      .index('patientAddress')
+      .openCursor(IDBKeyRange.only(patientAddress));
+    let removed = 0;
+
+    cursorRequest.onsuccess = () => {
+      const cursor = cursorRequest.result;
+      if (!cursor) return;
+      cursor.delete();
+      removed++;
+      cursor.continue();
+    };
+    tx.oncomplete = () => {
+      db.close();
+      resolve(removed);
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error);
+    };
+  });
+}
+
+/* ── Cached PDF binaries for offline viewing (#350) ──────────────── */
+
+/** Snapshot id prefix that keeps cached PDFs apart from cached record JSON. */
+export const PDF_SNAPSHOT_PREFIX = 'pdf:';
+
+/** Encrypted store of rendered record PDFs, read back with zero network access. */
+export interface RecordPdfBinaryCache {
+  get(patientAddress: string, recordId: string): Promise<Uint8Array | null>;
+  put(patientAddress: string, recordId: string, pdf: Uint8Array, ttlMs?: number): Promise<void>;
+  delete(patientAddress: string, recordId: string): Promise<void>;
+}
+
+interface CachedPdfPayload {
+  mime: 'application/pdf';
+  base64: string;
+  byteLength: number;
+}
+
+/**
+ * Default PDF cache, layered on the encrypted IndexedDB snapshot store: each PDF
+ * is AES-256-GCM sealed and bound to `patientAddress:pdf:recordId`.
+ */
+export const indexedDbRecordPdfCache: RecordPdfBinaryCache = {
+  async get(patientAddress, recordId) {
+    const payload = await getDecryptedRecordSnapshot<CachedPdfPayload>(
+      patientAddress,
+      `${PDF_SNAPSHOT_PREFIX}${recordId}`,
+    );
+    if (!payload || payload.mime !== 'application/pdf' || typeof payload.base64 !== 'string') {
+      return null;
+    }
+    const bytes = new Uint8Array(Buffer.from(payload.base64, 'base64'));
+    return bytes.byteLength === payload.byteLength ? bytes : null;
+  },
+  async put(patientAddress, recordId, pdf, ttlMs) {
+    const payload: CachedPdfPayload = {
+      mime: 'application/pdf',
+      base64: Buffer.from(pdf).toString('base64'),
+      byteLength: pdf.byteLength,
+    };
+    await saveDecryptedRecordSnapshot(
+      patientAddress,
+      `${PDF_SNAPSHOT_PREFIX}${recordId}`,
+      payload,
+      ttlMs,
+    );
+  },
+  delete(patientAddress, recordId) {
+    return deleteRecordSnapshot(patientAddress, `${PDF_SNAPSHOT_PREFIX}${recordId}`);
+  },
+};
+
+/** In-memory PDF cache for tests and browsers without IndexedDB. */
+export function createMemoryRecordPdfCache(): RecordPdfBinaryCache {
+  const entries = new Map<string, Uint8Array>();
+  const key = (patientAddress: string, recordId: string) => `${patientAddress}:${recordId}`;
+  return {
+    async get(patientAddress, recordId) {
+      const bytes = entries.get(key(patientAddress, recordId));
+      return bytes ? bytes.slice() : null;
+    },
+    async put(patientAddress, recordId, pdf) {
+      entries.set(key(patientAddress, recordId), pdf.slice());
+    },
+    async delete(patientAddress, recordId) {
+      entries.delete(key(patientAddress, recordId));
+    },
+  };
+}

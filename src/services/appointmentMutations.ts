@@ -537,3 +537,150 @@ export function useAtomicAppointmentCheckoutMutation(
     },
   });
 }
+
+/* ─── Idempotent appointment submission (#351) ──────────────────────── */
+
+import { createAppointment } from '@/services/api.service';
+import {
+  createIdempotencyMemo,
+  deriveAppointmentIdempotencyKey,
+  type AppointmentIdempotencyInput,
+} from '@/lib/stellar';
+import type { Memo } from '@stellar/stellar-sdk';
+
+/** Raised when the same booking (patient, slot, date) is submitted twice. */
+export class DuplicateAppointmentSubmissionError extends Error {
+  readonly code = 'DUPLICATE_SUBMISSION';
+  readonly status = 409;
+
+  constructor(
+    readonly idempotencyKey: string,
+    /** The appointment the first submission created, when known. */
+    readonly existing?: Appointment,
+  ) {
+    super(
+      existing
+        ? 'This appointment was already booked; the original booking was kept.'
+        : 'This appointment is already being submitted. Please wait for it to finish.',
+    );
+    this.name = 'DuplicateAppointmentSubmissionError';
+  }
+}
+
+/** True for a local duplicate or the backend's 409 for a repeated idempotency key. */
+export function isDuplicateSubmissionError(error: unknown): boolean {
+  if (error instanceof DuplicateAppointmentSubmissionError) return true;
+  const apiError = error as Partial<ApiError> | undefined;
+  if (apiError?.status !== 409) return false;
+  const code = apiError.code?.replace(/[^a-z]/gi, '').toLowerCase();
+  return code === 'duplicatesubmission' || code === 'idempotencyconflict' || code === 'duplicateappointment';
+}
+
+/**
+ * Tracks submissions by idempotency key on this device.
+ * - While a key is in flight, a second submission is rejected (double clicks, two tabs
+ *   sharing the guard).
+ * - Once a key has succeeded, a repeat submission is rejected with the original
+ *   appointment attached, and no request is sent.
+ * - A failed submission releases its key, so the user can retry; the retry reuses the
+ *   same key and the backend deduplicates it if the first request did land.
+ */
+export class AppointmentSubmissionGuard {
+  private readonly inFlight = new Set<string>();
+  private readonly completed = new Map<string, Appointment>();
+
+  isInFlight(key: string): boolean {
+    return this.inFlight.has(key);
+  }
+
+  getCompleted(key: string): Appointment | undefined {
+    return this.completed.get(key);
+  }
+
+  async run(key: string, submit: () => Promise<Appointment>): Promise<Appointment> {
+    const existing = this.completed.get(key);
+    if (existing) throw new DuplicateAppointmentSubmissionError(key, existing);
+    if (this.inFlight.has(key)) throw new DuplicateAppointmentSubmissionError(key);
+
+    this.inFlight.add(key);
+    try {
+      const appointment = await submit();
+      this.completed.set(key, appointment);
+      return appointment;
+    } finally {
+      this.inFlight.delete(key);
+    }
+  }
+
+  /** Forgets a completed key, e.g. after the appointment was cancelled and may be rebooked. */
+  forget(key: string): void {
+    this.completed.delete(key);
+    this.inFlight.delete(key);
+  }
+}
+
+/** Guard shared by the booking flow. */
+export const appointmentSubmissionGuard = new AppointmentSubmissionGuard();
+
+export type AppointmentPayload = Parameters<typeof createAppointment>[0];
+
+export interface IdempotentPaymentStep {
+  /** Returns the hash of an earlier successful payment carrying this key's memo, if any. */
+  findExisting: (idempotencyKey: string) => Promise<string | null>;
+  /** Sends the payment with `memo` and returns its transaction hash. */
+  pay: (memo: Memo) => Promise<string>;
+}
+
+export interface SubmitAppointmentIdempotentlyParams {
+  identity: AppointmentIdempotencyInput;
+  payload: AppointmentPayload;
+  /** On-chain fee payment, if the booking is paid with Stellar. */
+  payment?: IdempotentPaymentStep | undefined;
+}
+
+export interface SubmitAppointmentIdempotentlyDeps {
+  guard?: AppointmentSubmissionGuard;
+  create?: typeof createAppointment;
+}
+
+/**
+ * Books an appointment so that a network drop at any point cannot create a second
+ * booking or charge the fee twice:
+ * 1. derives `Hash(patientKey, slotId, date)` as the idempotency key;
+ * 2. rejects the submission if the same key is in flight or already booked here;
+ * 3. if paying on-chain, looks for an earlier payment with the key's hash memo and
+ *    reuses it, otherwise pays with that memo;
+ * 4. creates the appointment with the key in the `Idempotency-Key` header, and turns a
+ *    backend duplicate (409) into {@link DuplicateAppointmentSubmissionError}.
+ */
+export async function submitAppointmentIdempotently(
+  params: SubmitAppointmentIdempotentlyParams,
+  deps: SubmitAppointmentIdempotentlyDeps = {},
+): Promise<{ appointment: Appointment; idempotencyKey: string; txHash?: string }> {
+  const guard = deps.guard ?? appointmentSubmissionGuard;
+  const create = deps.create ?? createAppointment;
+  const idempotencyKey = deriveAppointmentIdempotencyKey(params.identity);
+  let txHash: string | undefined;
+
+  const appointment = await guard.run(idempotencyKey, async () => {
+    if (params.payment) {
+      txHash =
+        (await params.payment.findExisting(idempotencyKey)) ??
+        (await params.payment.pay(createIdempotencyMemo(idempotencyKey)));
+    }
+    try {
+      return await create(
+        txHash ? { ...params.payload, txHash } : params.payload,
+        { idempotencyKey },
+      );
+    } catch (err) {
+      if (isDuplicateSubmissionError(err)) {
+        const data = (err as Partial<ApiError>).data as { appointment?: Appointment } | null | undefined;
+        throw new DuplicateAppointmentSubmissionError(idempotencyKey, data?.appointment);
+      }
+      throw err;
+    }
+  });
+
+  return { appointment, idempotencyKey, ...(txHash ? { txHash } : {}) };
+}
