@@ -4,6 +4,8 @@ import {
   checkOfficialDomain,
   computeShieldFingerprint,
   createShieldStore,
+  hasSuspiciousHomoglyph,
+  isPunycodeHostname,
   isShieldCompromised,
   shieldAttestationMessage,
   validateShield,
@@ -176,6 +178,28 @@ describe('checkOfficialDomain', () => {
     expect(checkOfficialDomain({ hostname: 'app.heliora.io', protocol: 'https:' }, []).status).toBe(
       'unconfigured',
     );
+  });
+});
+
+describe('anti-phishing domain spoofing detection', () => {
+  const official = ['app.heliora.io'];
+
+  it('flags punycode hostnames as spoofing', () => {
+    expect(isPunycodeHostname('xn--pple-43d.com')).toBe(true);
+    expect(isPunycodeHostname('app.heliora.io')).toBe(false);
+
+    const result = checkOfficialDomain({ hostname: 'xn--heliora-xyz.example', protocol: 'https:' }, official);
+    expect(result.status).toBe('unofficial');
+    if (result.status === 'unofficial') expect(result.spoofing).toBe(true);
+  });
+
+  it('flags ASCII homoglyph look-alikes of official domains', () => {
+    expect(hasSuspiciousHomoglyph('app.he1iora.io', official)).toBe(true);
+    expect(hasSuspiciousHomoglyph('app.heliora.io', official)).toBe(false);
+
+    const result = checkOfficialDomain({ hostname: 'app.he1iora.io', protocol: 'https:' }, official);
+    expect(result.status).toBe('unofficial');
+    if (result.status === 'unofficial') expect(result.spoofing).toBe(true);
   });
 });
 

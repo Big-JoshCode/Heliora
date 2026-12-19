@@ -1,7 +1,15 @@
 'use client';
 
 import { useMutation, useQueryClient, type QueryKey } from '@tanstack/react-query';
-import { cancelAppointmentWithPenalty, type ApiError } from '@/services/api.service';
+import {
+  cancelAppointmentWithPenalty,
+  shareRecord,
+  type ApiError,
+} from '@/services/api.service';
+import {
+  encryptForReferralOwner,
+  type PreCiphertext,
+} from '@/lib/delegatedProxy';
 import { traceUserAction } from '@/lib/sentry';
 import {
   AtomicBatchRollbackError,
@@ -99,6 +107,87 @@ export interface UseCancelAppointmentOptions {
     error: ApiError,
   ) => void;
   onCancelled?: (appointment: Appointment) => void;
+}
+
+export type ReferralPermission = 'read' | 'download' | 'share';
+
+export interface ReferralBundleInput {
+  patientAddress: string;
+  specialistAddress: string;
+  specialistPublicKey: JsonWebKey;
+  recordIds: string[];
+  permissions: ReferralPermission[];
+  reason?: string;
+}
+
+export interface EncryptedReferralBundle {
+  version: 1;
+  generatedAt: string;
+  patientAddress: string;
+  specialistAddress: string;
+  recordIds: string[];
+  permissions: ReferralPermission[];
+  reason?: string;
+  ciphertext: PreCiphertext;
+}
+
+/**
+ * Grants the selected record permissions, then encrypts the referral metadata
+ * for the specialist's P-256 public key.
+ *
+ * Permission grants are intentionally explicit: no selected record is shared
+ * beyond the permissions supplied by the caller.
+ */
+export async function createEncryptedReferralBundle(
+  input: ReferralBundleInput,
+): Promise<EncryptedReferralBundle> {
+  if (input.recordIds.length === 0) {
+    throw new Error('Select at least one historical medical record.');
+  }
+  if (input.permissions.length === 0) {
+    throw new Error('Select at least one referral permission.');
+  }
+
+  const payload = {
+    patientAddress: input.patientAddress,
+    specialistAddress: input.specialistAddress,
+    recordIds: input.recordIds,
+    permissions: input.permissions,
+    reason: input.reason,
+  };
+  const ciphertext = await encryptForReferralOwner(
+    new TextEncoder().encode(JSON.stringify(payload)),
+    input.specialistPublicKey,
+  );
+
+  await Promise.all(
+    input.recordIds.map((recordId) =>
+      shareRecord(recordId, input.specialistAddress, input.permissions),
+    ),
+  );
+
+  return {
+    version: 1,
+    generatedAt: new Date().toISOString(),
+    patientAddress: input.patientAddress,
+    specialistAddress: input.specialistAddress,
+    recordIds: [...input.recordIds],
+    permissions: [...input.permissions],
+    ...(input.reason ? { reason: input.reason } : {}),
+    ciphertext,
+  };
+}
+
+export function useCreateReferralBundleMutation(options?: {
+  onSuccess?: (bundle: EncryptedReferralBundle, variables: ReferralBundleInput) => void;
+  onError?: (error: Error, variables: ReferralBundleInput) => void;
+}) {
+  return useMutation<EncryptedReferralBundle, Error, ReferralBundleInput>({
+    mutationKey: ['referrals', 'create-bundle'],
+    mutationFn: createEncryptedReferralBundle,
+    onSuccess: options?.onSuccess,
+    onError: options?.onError,
+  });
 }
 
 /**

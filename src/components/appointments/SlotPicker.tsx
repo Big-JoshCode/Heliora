@@ -4,6 +4,13 @@ import { useState, useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { fetchSlots } from '@/services/api.service';
 import { evaluateRecurringPlan } from '@/lib/rrule';
+import {
+  detectPatientTimezone,
+  formatInTimezone,
+  formatSlotDate,
+  formatSlotTime,
+  formatTimeZoneLabel,
+} from '@/lib/calendarLinks';
 import type { TimeSlot, RecurrenceCadence, RecurringAppointmentPlan } from '@/types';
 
 interface Props {
@@ -13,11 +20,12 @@ interface Props {
   recurringPlan?: RecurringAppointmentPlan | null;
   onSelectRecurringPlan?: (plan: RecurringAppointmentPlan | null) => void;
   baseFee?: number;
+  doctorTimeZone?: string;
 }
 
-function groupByDate(slots: TimeSlot[]) {
+function groupByDate(slots: TimeSlot[], timeZone: string) {
   return slots.reduce<Record<string, TimeSlot[]>>((acc, slot) => {
-    const date = new Date(slot.datetime).toLocaleDateString();
+    const date = formatSlotDate(slot.datetime, timeZone);
     (acc[date] ??= []).push(slot);
     return acc;
   }, {});
@@ -30,9 +38,12 @@ export default function SlotPicker({
   recurringPlan,
   onSelectRecurringPlan,
   baseFee = 10,
+  doctorTimeZone,
 }: Props) {
   const [cadence, setCadence] = useState<RecurrenceCadence>('none');
   const [sessionCount, setSessionCount] = useState<number>(4);
+  const [patientTimeZone, setPatientTimeZone] = useState(detectPatientTimezone);
+  const doctorZone = doctorTimeZone || detectPatientTimezone();
 
   const { data: slots, isLoading } = useQuery({
     queryKey: ['slots', doctorId],
@@ -76,6 +87,7 @@ export default function SlotPicker({
 
   const grouped = groupByDate(
     slots?.filter((s) => s.available || s.slotType === 'buffer') ?? [],
+    patientTimeZone,
   );
   const dates = Object.keys(grouped);
 
@@ -85,6 +97,30 @@ export default function SlotPicker({
 
   return (
     <div className="space-y-5">
+      <div className="rounded-xl border border-border bg-surface-card p-3">
+        <label htmlFor="patient-timezone" className="block text-xs font-medium text-text-2">
+          Your timezone
+        </label>
+        <select
+          id="patient-timezone"
+          aria-label="Patient timezone"
+          value={patientTimeZone}
+          onChange={(event) => setPatientTimeZone(event.target.value)}
+          className="mt-1 w-full rounded-md border border-border bg-surface-inset px-3 py-2 text-xs text-text-1"
+        >
+          {[patientTimeZone, 'UTC', 'America/New_York', 'Europe/Paris']
+            .filter((zone, index, zones) => zones.indexOf(zone) === index)
+            .map((zone) => (
+              <option key={zone} value={zone}>
+                {zone.replace(/_/g, ' ')} ({formatTimeZoneLabel(zone)})
+              </option>
+            ))}
+        </select>
+        <p className="mt-1 text-2xs text-text-3">
+          Doctor local time: {formatTimeZoneLabel(doctorZone)} ({doctorZone})
+        </p>
+      </div>
+
       {/* Recurrence Cadence Mode Selector */}
       <div className="rounded-xl border border-border bg-surface-card p-3 space-y-3">
         <div className="flex items-center justify-between">
@@ -175,10 +211,11 @@ export default function SlotPicker({
                       {isEmergency && (
                         <span className="inline-block w-1.5 h-1.5 rounded-full bg-orange-400 mr-1.5" />
                       )}
-                      {new Date(slot.datetime).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}
+                      {formatSlotTime(slot.datetime, patientTimeZone)}
+                      <span className="block text-2xs opacity-75">
+                        Doctor: {formatSlotTime(slot.datetime, doctorZone)} (
+                        {formatTimeZoneLabel(doctorZone)})
+                      </span>
                       {isBuffer && ' (buffer)'}
                     </button>
                   );
@@ -216,9 +253,7 @@ export default function SlotPicker({
               <div className="text-2xs text-text-3 line-through">
                 {currentPlan.totalOriginalFee} XLM
               </div>
-              <div className="text-sm font-bold text-text-1">
-                {currentPlan.finalBundleFee} XLM
-              </div>
+              <div className="text-sm font-bold text-text-1">{currentPlan.finalBundleFee} XLM</div>
             </div>
           </div>
 
@@ -229,7 +264,9 @@ export default function SlotPicker({
               <span
                 className={`font-semibold ${currentPlan.allAvailable ? 'text-green' : 'text-red-500'}`}
               >
-                {currentPlan.allAvailable ? 'All Slots Verified & Locked' : 'Scheduling Conflict Detected'}
+                {currentPlan.allAvailable
+                  ? 'All Slots Verified & Locked'
+                  : 'Scheduling Conflict Detected'}
               </span>
             </div>
             <div className="space-y-1.5 max-h-40 overflow-y-auto">
@@ -244,7 +281,12 @@ export default function SlotPicker({
                 >
                   <div className="flex items-center gap-2">
                     <span className="text-2xs font-mono text-text-3">#{idx + 1}</span>
-                    <span>{new Date(occ.datetime).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</span>
+                    <span>
+                      {formatInTimezone(occ.datetime, patientTimeZone, {
+                        dateStyle: 'medium',
+                        timeStyle: 'short',
+                      })}
+                    </span>
                   </div>
                   <div>
                     {occ.isAvailable ? (
@@ -264,7 +306,8 @@ export default function SlotPicker({
 
           {!currentPlan.allAvailable && (
             <p role="alert" className="text-xs text-red-500">
-              One or more target recurring slots are unavailable or reserved as buffer. Please choose another starting slot.
+              One or more target recurring slots are unavailable or reserved as buffer. Please
+              choose another starting slot.
             </p>
           )}
         </div>
