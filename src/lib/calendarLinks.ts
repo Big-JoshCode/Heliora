@@ -2,6 +2,44 @@ import type { Appointment } from '@/types';
 
 const APPOINTMENT_DURATION_MS = 60 * 60 * 1000;
 
+export function detectPatientTimezone(): string {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+}
+
+export function formatInTimezone(
+  date: Date | string,
+  timeZone: string,
+  options: Intl.DateTimeFormatOptions,
+): string {
+  return new Intl.DateTimeFormat('en-US', { ...options, timeZone }).format(
+    typeof date === 'string' ? new Date(date) : date,
+  );
+}
+
+export function formatSlotDate(date: Date | string, timeZone: string): string {
+  return formatInTimezone(date, timeZone, {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+}
+
+export function formatSlotTime(date: Date | string, timeZone: string): string {
+  return formatInTimezone(date, timeZone, {
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+export function formatTimeZoneLabel(timeZone: string): string {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    timeZoneName: 'short',
+  }).formatToParts(new Date());
+  return parts.find((part) => part.type === 'timeZoneName')?.value ?? timeZone;
+}
+
 interface CalendarEventParams {
   title: string;
   start: Date;
@@ -53,8 +91,7 @@ function buildEventParams(appt: Appointment): CalendarEventParams {
     start,
     end,
     description: lines.join('\n'),
-    location:
-      appt.type === 'telemedicine' && appt.videoRoomUrl ? appt.videoRoomUrl : undefined,
+    location: appt.type === 'telemedicine' && appt.videoRoomUrl ? appt.videoRoomUrl : undefined,
     uid: `${appt.id}@heliora`,
   };
 }
@@ -85,9 +122,7 @@ export function outlookCalendarUrl(appt: Appointment): string {
 
 export function yahooCalendarUrl(appt: Appointment): string {
   const p = buildEventParams(appt);
-  const totalMinutes = Math.floor(
-    (p.end.getTime() - p.start.getTime()) / 60_000,
-  );
+  const totalMinutes = Math.floor((p.end.getTime() - p.start.getTime()) / 60_000);
   const hours = String(Math.floor(totalMinutes / 60)).padStart(2, '0');
   const mins = String(totalMinutes % 60).padStart(2, '0');
 

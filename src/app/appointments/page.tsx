@@ -260,6 +260,7 @@ function BookingFlow() {
           <p className="font-semibold text-slate-900 mb-4">Dr. {doctor.name} — {doctor.specialty}</p>
           <SlotPicker
             doctorId={doctor.id}
+            doctorTimeZone={doctor.timezone}
             selected={slot}
             onSelect={(s) => { setSlot(s); setSlotError(''); }}
             recurringPlan={recurringPlan}

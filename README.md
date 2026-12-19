@@ -99,6 +99,9 @@ Full API reference documenting all endpoints, request/response shapes, and authe
 
 📄 [`docs/api.md`](./docs/api.md)
 
+Clinical safety, openFDA integration, override audit, and emergency escalation:
+📄 [`docs/clinical-safety.md`](./docs/clinical-safety.md)
+
 ### Quick Overview
 
 | Endpoint Group | Base Path | Auth |
