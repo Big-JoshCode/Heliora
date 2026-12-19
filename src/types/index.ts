@@ -52,6 +52,10 @@ export interface Doctor {
   name: string;
   specialty: string;
   address: string;
+  /** Optional IANA timezone for appointment display. */
+  timezone?: string;
+  /** P-256 public key used to encrypt referral bundles for this specialist. */
+  referralPublicKey?: JsonWebKey;
 }
 
 export interface TimeSlot {
