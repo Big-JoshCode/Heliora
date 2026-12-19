@@ -94,6 +94,34 @@ self.addEventListener('fetch', (event) => {
   }
 });
 
+self.addEventListener('push', (event) => {
+  let payload = {};
+  try {
+    payload = event.data?.json() ?? {};
+  } catch {
+    payload = { body: event.data?.text() ?? 'You have a new notification.' };
+  }
+
+  event.waitUntil(
+    self.registration.showNotification(payload.title || 'Heliora reminder', {
+      body: payload.body || 'You have an upcoming appointment.',
+      tag: payload.tag,
+      data: { url: payload.url || '/dashboard/patient/appointments' },
+    }),
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const targetUrl = new URL(event.notification.data?.url || '/dashboard/patient/appointments', self.location.origin).href;
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+      const existing = clients.find((client) => client.url === targetUrl);
+      return existing ? existing.focus() : self.clients.openWindow(targetUrl);
+    }),
+  );
+});
+
 /* The worker never reads clinical records or authentication tokens. It only
  * wakes an open app tab, where the authenticated page decrypts and syncs its
  * own IndexedDB outbox. */

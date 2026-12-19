@@ -76,4 +76,27 @@ describe('Doctor Prescription Form ZK Dosage Boundary Integration (#214)', () =>
       await screen.findByText(/Dosage Boundary Exceeded: 500mg exceeds safe threshold/i),
     ).toBeInTheDocument();
   });
+
+  it('shows a pediatric therapeutic-window warning for an excessive mg/kg dose', () => {
+    render(
+      <QueryClientProvider client={queryClient}>
+        <NewRecordForm patientAddress="GPATIENT" patientAge={8} onSuccess={jest.fn()} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.change(screen.getByPlaceholderText(/e\.g\. Amoxicillin 500mg TID/i), {
+      target: { value: 'Amoxicillin 500mg PO TID' },
+    });
+    fireEvent.change(screen.getByLabelText(/Patient weight in kilograms/i), {
+      target: { value: '20' },
+    });
+    fireEvent.change(screen.getByLabelText(/Minimum therapeutic dose/i), {
+      target: { value: '5' },
+    });
+    fireEvent.change(screen.getByLabelText(/Maximum therapeutic dose/i), {
+      target: { value: '10' },
+    });
+
+    expect(screen.getByRole('alert')).toHaveTextContent(/25\.00 mg\/kg per dose is above/i);
+  });
 });

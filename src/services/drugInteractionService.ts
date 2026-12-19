@@ -12,6 +12,52 @@ interface DrugInteractionRule {
   recommendation: string;
 }
 
+export interface PediatricDoseAssessment {
+  doseMgPerKg: number;
+  minimumDoseMg: number;
+  maximumDoseMg: number;
+  minimumMgPerKg: number;
+  maximumMgPerKg: number;
+  status: 'below' | 'within' | 'above';
+}
+
+/** Compares a per-administration dose against a clinician-verified mg/kg window. */
+export function assessPediatricDose(params: {
+  doseMg: number;
+  weightKg: number;
+  minimumMgPerKg: number;
+  maximumMgPerKg: number;
+}): PediatricDoseAssessment | null {
+  const { doseMg, weightKg, minimumMgPerKg, maximumMgPerKg } = params;
+  if (
+    !Number.isFinite(doseMg) ||
+    doseMg <= 0 ||
+    !Number.isFinite(weightKg) ||
+    weightKg <= 0 ||
+    !Number.isFinite(minimumMgPerKg) ||
+    minimumMgPerKg < 0 ||
+    !Number.isFinite(maximumMgPerKg) ||
+    maximumMgPerKg <= minimumMgPerKg
+  ) {
+    return null;
+  }
+
+  const doseMgPerKg = doseMg / weightKg;
+  return {
+    doseMgPerKg,
+    minimumDoseMg: minimumMgPerKg * weightKg,
+    maximumDoseMg: maximumMgPerKg * weightKg,
+    minimumMgPerKg,
+    maximumMgPerKg,
+    status:
+      doseMgPerKg < minimumMgPerKg
+        ? 'below'
+        : doseMgPerKg > maximumMgPerKg
+          ? 'above'
+          : 'within',
+  };
+}
+
 const DRUG_INTERACTION_RULES: DrugInteractionRule[] = [
   {
     drugA: ['warfarin', 'coumadin', 'jantoven'],

@@ -18,6 +18,13 @@ import type { Appointment } from '@/types';
 /** Mutation key shared by every in-flight cancellation, used to coordinate refetches. */
 export const CANCEL_APPOINTMENT_MUTATION_KEY = ['appointments', 'cancel'] as const;
 
+/** Identifies the booking race where another patient claimed the selected slot. */
+export function isSlotTakenError(error: Partial<ApiError> | undefined): boolean {
+  if (error?.status !== 409) return false;
+  const code = error.code?.replace(/[^a-z]/gi, '').toLowerCase();
+  return code === 'slottaken' || /slot\s+taken/i.test(error.message ?? '');
+}
+
 export interface CancelAppointmentContext {
   /** Full snapshot of the appointment list taken before the optimistic write. */
   previousAppointments: Appointment[] | undefined;
