@@ -478,3 +478,135 @@ export function computeExpirationCountdown(
     formatted,
   };
 }
+
+
+/* ─── Cryptographic time-bound share links (#283) ──────────────────────── */
+
+const SHARE_TOKEN_BYTES = 32; // 256-bit capability secret
+const DEFAULT_SHARE_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
+const BASE64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+/** Unpadded RFC 4648 base64url encoding of raw bytes. */
+function base64url(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i]!;
+    const b1 = bytes[i + 1];
+    const b2 = bytes[i + 2];
+    out += BASE64URL[b0 >> 2];
+    out += BASE64URL[((b0 & 3) << 4) | ((b1 ?? 0) >> 4)];
+    if (b1 === undefined) break;
+    out += BASE64URL[((b1 & 15) << 2) | ((b2 ?? 0) >> 6)];
+    if (b2 === undefined) break;
+    out += BASE64URL[b2 & 63];
+  }
+  return out;
+}
+
+export interface ShareLinkToken {
+  /** URL-safe 256-bit capability secret; whoever holds it can open the share until it expires. */
+  token: string;
+  recordId: string;
+  granterAddress: string;
+  granteeAddress?: string;
+  createdAt: number; // Unix seconds
+  expiresAt: number; // Unix seconds
+  permissions: AccessPermission[];
+  revokedAt?: number;
+}
+
+export interface CreateShareTokenParams {
+  recordId: string;
+  granterAddress: string;
+  granteeAddress?: string;
+  /** Validity window in days (ignored when `ttlSeconds` is given). Default 7. */
+  expirationDays?: number;
+  ttlSeconds?: number;
+  permissions?: AccessPermission[];
+  nowSeconds?: number;
+}
+
+export interface ShareTokenValidation {
+  isValid: boolean;
+  isExpired: boolean;
+  isRevoked: boolean;
+  remainingSeconds: number;
+}
+
+/**
+ * Mints a cryptographically random, unguessable, time-bound share token for a
+ * record. The 256-bit secret is drawn from the platform CSPRNG
+ * (`crypto.getRandomValues`). Time/space O(1).
+ */
+export function createShareToken(params: CreateShareTokenParams): ShareLinkToken {
+  if (!params.recordId.trim()) throw new Error('Record ID is required to mint a share token.');
+  if (!StrKey.isValidEd25519PublicKey(params.granterAddress)) {
+    throw new Error('Granter address must be a valid Stellar Ed25519 public key.');
+  }
+  if (params.granteeAddress !== undefined && !StrKey.isValidEd25519PublicKey(params.granteeAddress)) {
+    throw new Error('Grantee address must be a valid Stellar Ed25519 public key.');
+  }
+
+  const now = params.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const ttl =
+    params.ttlSeconds ??
+    (params.expirationDays !== undefined ? params.expirationDays * 24 * 60 * 60 : DEFAULT_SHARE_TTL_SECONDS);
+  const expiresAt = now + Math.floor(ttl);
+  if (!Number.isFinite(expiresAt) || expiresAt <= now) {
+    throw new Error('Share token expiration must be strictly in the future.');
+  }
+
+  const secret = new Uint8Array(SHARE_TOKEN_BYTES);
+  crypto.getRandomValues(secret);
+
+  return {
+    token: base64url(secret),
+    recordId: params.recordId.trim(),
+    granterAddress: params.granterAddress,
+    ...(params.granteeAddress !== undefined ? { granteeAddress: params.granteeAddress } : {}),
+    createdAt: now,
+    expiresAt,
+    permissions: params.permissions ?? [AccessPermission.READ],
+  };
+}
+
+/**
+ * SHA-256 hex digest of a share token's secret. Store/log THIS on-chain instead
+ * of the raw token, so the capability secret never touches the ledger.
+ */
+export async function hashShareToken(token: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token)));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Builds a shareable URL. The secret lives in the URL fragment (`#`), which
+ * browsers do not send to servers, keeping the capability out of request logs.
+ */
+export function generateShareLink(token: ShareLinkToken, baseUrl = 'https://app.heliora.io'): string {
+  const params = new URLSearchParams({ record: token.recordId, exp: String(token.expiresAt) });
+  return `${baseUrl.replace(/\/+$/, '')}/records/shared#token=${token.token}&${params.toString()}`;
+}
+
+/** Validates a share token against the current time and its revocation state. */
+export function validateShareToken(
+  token: ShareLinkToken,
+  nowSeconds: number = Math.floor(Date.now() / 1000),
+): ShareTokenValidation {
+  const isExpired = token.expiresAt <= nowSeconds;
+  const isRevoked = token.revokedAt !== undefined;
+  return {
+    isValid: !isExpired && !isRevoked,
+    isExpired,
+    isRevoked,
+    remainingSeconds: Math.max(0, token.expiresAt - nowSeconds),
+  };
+}
+
+/** Returns a revoked copy of the token (immutable update). */
+export function revokeShareToken(
+  token: ShareLinkToken,
+  nowSeconds: number = Math.floor(Date.now() / 1000),
+): ShareLinkToken {
+  return { ...token, revokedAt: nowSeconds };
+}
