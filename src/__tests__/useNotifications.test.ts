@@ -6,6 +6,7 @@
 import { renderHook, act } from '@testing-library/react';
 import { useNotifications } from '@/hooks/useNotifications';
 import { eventManager, EventType } from '@/lib/contractEventListener';
+import { buildAppointmentReminderSchedule } from '@/lib/appEvents';
 
 const mockClose = jest.fn();
 const mockAddEventListener = jest.fn();
@@ -69,6 +70,37 @@ describe('EventSource (browser API used by useNotifications)', () => {
 });
 
 describe('Notification event shapes', () => {
+  it('schedules 24-hour and 1-hour reminders before an appointment', () => {
+    const now = Date.parse('2026-12-19T00:00:00.000Z');
+    const reminders = buildAppointmentReminderSchedule(
+      {
+        appointmentId: 'appt-1',
+        doctorName: 'Chen',
+        datetime: '2026-12-20T12:00:00.000Z',
+      },
+      now,
+    );
+
+    expect(reminders.map(({ hoursBefore }) => hoursBefore)).toEqual([24, 1]);
+    expect(reminders.map(({ scheduledAt }) => new Date(scheduledAt).toISOString())).toEqual([
+      '2026-12-19T12:00:00.000Z',
+      '2026-12-20T11:00:00.000Z',
+    ]);
+  });
+
+  it('omits reminders whose lead time has already passed', () => {
+    const reminders = buildAppointmentReminderSchedule(
+      {
+        appointmentId: 'appt-2',
+        doctorName: 'Chen',
+        datetime: '2026-12-19T11:00:00.000Z',
+      },
+      Date.parse('2026-12-19T09:30:00.000Z'),
+    );
+
+    expect(reminders.map(({ hoursBefore }) => hoursBefore)).toEqual([1]);
+  });
+
   it('access_request event type is a string', () => {
     expect(typeof 'access_request').toBe('string');
   });

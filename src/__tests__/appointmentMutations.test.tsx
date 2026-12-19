@@ -3,6 +3,7 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   describeCancellationError,
+  isSlotTakenError,
   markAppointmentCancelled,
   rollbackAppointmentCancellation,
   useCancelAppointmentMutation,
@@ -28,6 +29,17 @@ const a1 = base;
 const a2: Appointment = { ...base, id: 'a2', status: 'pending' };
 
 describe('appointment cancellation cache helpers', () => {
+  it.each([
+    [{ status: 409, code: 'SlotTaken' }, true],
+    [{ status: 409, code: 'SLOT_TAKEN' }, true],
+    [{ status: 409, message: 'Slot taken by another patient' }, true],
+    [{ status: 409, code: 'DUPLICATE_NULLIFIER' }, false],
+    [{ status: 400, code: 'SlotTaken' }, false],
+    [undefined, false],
+  ])('classifies booking slot conflicts: %p', (error, expected) => {
+    expect(isSlotTakenError(error)).toBe(expected);
+  });
+
   it('marks only the target appointment cancelled without mutating input', () => {
     const list = [a1, a2];
     const next = markAppointmentCancelled(list, 'a1');

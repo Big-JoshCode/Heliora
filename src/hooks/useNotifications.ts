@@ -3,13 +3,19 @@
 import { useEffect, useRef, useCallback, useState } from 'react';
 import type { QueueStatusStage, StepAwayContact } from '@/types';
 import { eventManager, EventType, type ContractEvent } from '@/lib/contractEventListener';
+import {
+  buildAppointmentReminderSchedule,
+  onAppEvent,
+  type AppointmentReminderScheduleItem,
+} from '@/lib/appEvents';
 
 export type NotificationEventType =
   | 'access_request'
   | 'appointment_confirmed'
   | 'record_shared'
   | 'queue_position_update'
-  | 'doctor_ready';
+  | 'doctor_ready'
+  | 'appointment_reminder';
 
 export interface NotificationEvent {
   id: string;
@@ -24,7 +30,21 @@ const EVENT_LABELS: Record<NotificationEventType, string> = {
   record_shared: 'A medical record was shared with you',
   queue_position_update: 'Waiting room queue updated',
   doctor_ready: 'Your doctor is ready to begin consultation',
+  appointment_reminder: 'Upcoming appointment reminder',
 };
+
+function reminderStorageKey(address: string) {
+  return `heliora:appointment-reminders:${address}`;
+}
+
+function readStoredReminders(address: string): AppointmentReminderScheduleItem[] {
+  try {
+    const stored = localStorage.getItem(reminderStorageKey(address));
+    return stored ? (JSON.parse(stored) as AppointmentReminderScheduleItem[]) : [];
+  } catch {
+    return [];
+  }
+}
 
 interface UseNotificationsOptions {
   address: string | null;
@@ -34,9 +54,111 @@ interface UseNotificationsOptions {
 export function useNotifications({ address, onNotification }: UseNotificationsOptions) {
   const [unreadCount, setUnreadCount] = useState(0);
   const [notifications, setNotifications] = useState<NotificationEvent[]>([]);
+  const [appointmentRemindersEnabled, setAppointmentRemindersEnabledState] = useState(false);
+  const [pendingReminders, setPendingReminders] = useState<AppointmentReminderScheduleItem[]>([]);
   const esRef = useRef<EventSource | null>(null);
 
   const clearUnread = useCallback(() => setUnreadCount(0), []);
+
+  const setAppointmentRemindersEnabled = useCallback(
+    async (enabled: boolean) => {
+      if (!address) return false;
+      if (enabled) {
+        if (!('Notification' in window)) return false;
+        let permission = Notification.permission;
+        if (permission === 'default') permission = await Notification.requestPermission();
+        if (permission !== 'granted') return false;
+      }
+
+      try {
+        localStorage.setItem(`heliora:appointment-reminders-enabled:${address}`, String(enabled));
+      } catch {
+        return false;
+      }
+      setAppointmentRemindersEnabledState(enabled);
+      return true;
+    },
+    [address],
+  );
+
+  useEffect(() => {
+    if (!address) {
+      setAppointmentRemindersEnabledState(false);
+      setPendingReminders([]);
+      return;
+    }
+    try {
+      setAppointmentRemindersEnabledState(
+        localStorage.getItem(`heliora:appointment-reminders-enabled:${address}`) === 'true' &&
+          'Notification' in window &&
+          Notification.permission === 'granted',
+      );
+    } catch {
+      setAppointmentRemindersEnabledState(false);
+    }
+    setPendingReminders(readStoredReminders(address));
+  }, [address]);
+
+  useEffect(() => {
+    if (!address) return;
+    const unsubscribe = onAppEvent('appointment:booked', (appointment) => {
+      const newReminders = buildAppointmentReminderSchedule(appointment);
+      setPendingReminders((current) => {
+        const ids = new Set(newReminders.map((reminder) => reminder.id));
+        return [...current.filter((reminder) => !ids.has(reminder.id)), ...newReminders];
+      });
+    });
+    return unsubscribe;
+  }, [address]);
+
+  useEffect(() => {
+    if (!address) return;
+    try {
+      localStorage.setItem(reminderStorageKey(address), JSON.stringify(pendingReminders));
+    } catch {
+      // In-memory reminders remain available for this page session.
+    }
+  }, [address, pendingReminders]);
+
+  useEffect(() => {
+    if (!address || !appointmentRemindersEnabled) return;
+    const now = Date.now();
+    const futureReminders = pendingReminders.filter((reminder) => reminder.scheduledAt > now);
+    if (futureReminders.length !== pendingReminders.length) {
+      setPendingReminders(futureReminders);
+    }
+
+    const timers = futureReminders.map((reminder) =>
+      setTimeout(() => {
+        const event: NotificationEvent = {
+          id: reminder.id,
+          type: 'appointment_reminder',
+          message: `Appointment with Dr. ${reminder.doctorName} in ${reminder.hoursBefore} hour${reminder.hoursBefore === 1 ? '' : 's'}`,
+          timestamp: Date.now(),
+        };
+        setNotifications((current) => [event, ...current]);
+        setUnreadCount((count) => count + 1);
+        onNotification?.(event);
+
+        const options = {
+          body: new Date(reminder.datetime).toLocaleString(),
+          tag: reminder.id,
+          data: { url: '/dashboard/patient/appointments' },
+        };
+        if ('serviceWorker' in navigator) {
+          void navigator.serviceWorker.ready
+            .then((registration) => registration.showNotification('Appointment reminder', options))
+            .catch(() => undefined);
+        } else if ('Notification' in window && Notification.permission === 'granted') {
+          new Notification('Appointment reminder', options);
+        }
+
+        setPendingReminders((current) => current.filter((item) => item.id !== reminder.id));
+      }, reminder.scheduledAt - now),
+    );
+
+    return () => timers.forEach(clearTimeout);
+  }, [address, appointmentRemindersEnabled, onNotification, pendingReminders]);
 
   // 1. Subscribe to backend SSE stream
   useEffect(() => {
@@ -125,7 +247,13 @@ export function useNotifications({ address, onNotification }: UseNotificationsOp
     };
   }, [address, onNotification]);
 
-  return { notifications, unreadCount, clearUnread };
+  return {
+    notifications,
+    unreadCount,
+    clearUnread,
+    appointmentRemindersEnabled,
+    setAppointmentRemindersEnabled,
+  };
 }
 
 

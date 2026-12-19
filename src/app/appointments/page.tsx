@@ -14,6 +14,7 @@ import EligibilityProofs from '@/components/appointments/EligibilityProofs';
 import IntakeQuestionnaire from '@/components/appointments/IntakeQuestionnaire';
 import { CancellationPolicyMatrix } from '@/components/appointments/CancellationPolicy';
 import { createAppointment, fetchSubsidyTier } from '@/services/api.service';
+import { isSlotTakenError } from '@/services/appointmentMutations';
 import { emitAppEvent } from '@/lib/appEvents';
 import FeeInvoice from '@/components/appointments/FeeInvoice';
 import { computeFeeInvoice } from '@/lib/feeSubsidy';
@@ -174,6 +175,17 @@ function BookingFlow() {
       setQuote(null);
       setConfirmed(withVideoRoom(appt));
       setStep('confirmed');
+    },
+    onError: async (error) => {
+      if (!doctor || !isSlotTakenError(error)) return;
+      setSlot(null);
+      setRecurringPlan(null);
+      setSlotError('That time was just booked. The available slots have been refreshed; please choose another time.');
+      await queryClient.invalidateQueries({
+        queryKey: ['slots', doctor.id],
+        refetchType: 'all',
+      });
+      setStep('slots');
     },
   });
 

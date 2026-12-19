@@ -4,13 +4,12 @@ import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { createRecord, fetchRecords } from '@/services/api.service';
 import DiagnosisCodeInput from './DiagnosisCodeInput';
-import { checkMedicationInteractions } from '@/services/drugInteractionService';
+import { assessPediatricDose, checkMedicationInteractions } from '@/services/drugInteractionService';
 import { useWalletStore } from '@/store/useWalletStore';
 import { STELLAR_CONFIG } from '@/lib/stellar';
 import { TransactionBuilder, Networks, Operation, Asset, Memo, StrKey } from '@stellar/stellar-sdk';
 import type { DiagnosisCode, MedicationCheckResult } from '@/types';
 import { AlertTriangle, AlertOctagon, ShieldAlert, Info, ShieldCheck, Clock } from 'lucide-react';
-import { verifyPrescriptionDosage } from '@/lib/zkEligibility';
 import {
   buildIssuePrescriptionClaimInvocation,
   computeExpirationCountdown,
@@ -56,6 +55,12 @@ export default function NewRecordForm({
   const [isChecking, setIsChecking] = useState(false);
   const [zkThreshold, setZkThreshold] = useState<number>(20);
   const [zkStatus, setZkStatus] = useState<'idle' | 'verified' | 'exceeded'>('idle');
+  const [patientAgeInput, setPatientAgeInput] = useState(
+    patientAge === undefined ? '' : String(patientAge),
+  );
+  const [patientWeightKg, setPatientWeightKg] = useState('');
+  const [minimumDoseMgPerKg, setMinimumDoseMgPerKg] = useState('');
+  const [maximumDoseMgPerKg, setMaximumDoseMgPerKg] = useState('');
   const [pharmacyAddress, setPharmacyAddress] = useState('');
   const [claimExpiryHours, setClaimExpiryHours] = useState<number>(72);
   const [outbox, setOutbox] = useState<ClinicalOutboxItem[]>([]);
@@ -181,16 +186,35 @@ export default function NewRecordForm({
     return match ? parseFloat(match[1]!) : null;
   }, [form.prescription]);
 
+  const ageYears = Number(patientAgeInput);
+  const isPediatric =
+    patientAgeInput.trim() !== '' && Number.isFinite(ageYears) && ageYears >= 0 && ageYears < 18;
+  const pediatricDoseAssessment = useMemo(() => {
+    if (!isPediatric || extractedDosageMg === null) return null;
+    return assessPediatricDose({
+      doseMg: extractedDosageMg,
+      weightKg: Number(patientWeightKg),
+      minimumMgPerKg: Number(minimumDoseMgPerKg),
+      maximumMgPerKg: Number(maximumDoseMgPerKg),
+    });
+  }, [
+    extractedDosageMg,
+    isPediatric,
+    maximumDoseMgPerKg,
+    minimumDoseMgPerKg,
+    patientWeightKg,
+  ]);
+
   // Run ZK prescription dosage boundary check: dosage <= weight * safeThreshold
   useEffect(() => {
-    if (!extractedDosageMg || zkThreshold <= 0) {
+    if (isPediatric || !extractedDosageMg || zkThreshold <= 0) {
       setZkStatus('idle');
       return;
     }
     const referenceWeightKg = 70; // Reference clinical baseline for boundary check
-    const isValid = verifyPrescriptionDosage(extractedDosageMg, referenceWeightKg, zkThreshold);
+    const isValid = extractedDosageMg <= referenceWeightKg * zkThreshold;
     setZkStatus(isValid ? 'verified' : 'exceeded');
-  }, [extractedDosageMg, zkThreshold]);
+  }, [extractedDosageMg, isPediatric, zkThreshold]);
 
   // Automatically cross-check proposed prescription
   useEffect(() => {
@@ -560,8 +584,88 @@ export default function NewRecordForm({
           </div>
         )}
 
+        {patientAge === undefined && (
+          <label className="mt-2 block text-xs text-text-2">
+            Patient age (years)
+            <input
+              type="number"
+              min="0"
+              max="130"
+              value={patientAgeInput}
+              onChange={(event) => setPatientAgeInput(event.target.value)}
+              className="ml-2 w-20 rounded border border-border bg-surface-inset px-2 py-1 text-text-1"
+            />
+          </label>
+        )}
+
+        {isPediatric && extractedDosageMg !== null && (
+          <div className="mt-2 space-y-2 rounded-lg border border-border bg-surface-card p-2.5 text-xs">
+            <div className="font-semibold text-text-1">Pediatric dose check</div>
+            <p className="text-2xs text-text-3">
+              Enter measured weight and the medication-specific therapeutic window verified for
+              this indication. Dose is assessed per administration.
+            </p>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+              <label className="text-2xs text-text-2">
+                Weight (kg)
+                <input
+                  type="number"
+                  min="0.1"
+                  step="0.1"
+                  value={patientWeightKg}
+                  onChange={(event) => setPatientWeightKg(event.target.value)}
+                  className="mt-1 w-full rounded border border-border bg-surface-inset px-2 py-1 text-text-1"
+                  aria-label="Patient weight in kilograms"
+                />
+              </label>
+              <label className="text-2xs text-text-2">
+                Minimum (mg/kg)
+                <input
+                  type="number"
+                  min="0"
+                  step="0.1"
+                  value={minimumDoseMgPerKg}
+                  onChange={(event) => setMinimumDoseMgPerKg(event.target.value)}
+                  className="mt-1 w-full rounded border border-border bg-surface-inset px-2 py-1 text-text-1"
+                  aria-label="Minimum therapeutic dose in milligrams per kilogram"
+                />
+              </label>
+              <label className="text-2xs text-text-2">
+                Maximum (mg/kg)
+                <input
+                  type="number"
+                  min="0"
+                  step="0.1"
+                  value={maximumDoseMgPerKg}
+                  onChange={(event) => setMaximumDoseMgPerKg(event.target.value)}
+                  className="mt-1 w-full rounded border border-border bg-surface-inset px-2 py-1 text-text-1"
+                  aria-label="Maximum therapeutic dose in milligrams per kilogram"
+                />
+              </label>
+            </div>
+            {pediatricDoseAssessment ? (
+              <div
+                role={pediatricDoseAssessment.status === 'within' ? 'status' : 'alert'}
+                className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 font-medium text-2xs ${
+                  pediatricDoseAssessment.status === 'within'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                    : 'border-red-200 bg-red-50 text-red-700'
+                }`}
+              >
+                {pediatricDoseAssessment.status === 'within'
+                  ? `Within therapeutic window: ${pediatricDoseAssessment.doseMgPerKg.toFixed(2)} mg/kg per dose (${pediatricDoseAssessment.minimumDoseMg.toFixed(1)}-${pediatricDoseAssessment.maximumDoseMg.toFixed(1)} mg per dose)`
+                  : `Dosage warning: ${pediatricDoseAssessment.doseMgPerKg.toFixed(2)} mg/kg per dose is ${pediatricDoseAssessment.status} the ${pediatricDoseAssessment.minimumDoseMg.toFixed(1)}-${pediatricDoseAssessment.maximumDoseMg.toFixed(1)} mg therapeutic window`}
+              </div>
+            ) : (
+              <p className="text-2xs text-text-3">
+                Complete all three values to calculate the pediatric dose boundary.
+              </p>
+            )}
+          </div>
+        )}
+
         {/* ZK Prescription Dosage Boundary Check Integration (#214) */}
-        {extractedDosageMg !== null && (
+        {!isPediatric && extractedDosageMg !== null && (
           <div className="mt-2 p-2.5 rounded-lg border border-border bg-surface-card text-xs space-y-1.5">
             <div className="flex items-center justify-between">
               <span className="font-semibold text-text-1 flex items-center gap-1.5 text-2xs sm:text-xs">
