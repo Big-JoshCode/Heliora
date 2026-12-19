@@ -542,3 +542,255 @@ export function generateStaffInvitation(staff: StaffOnboardingRow, baseUrl = 'ht
     deliveryProgress: 100,
   };
 }
+
+
+/* ─── C-CDA (HL7 CDA R2 / C-CDA) bulk EHR import parser (#278) ──────────── */
+
+export interface CcdaAllergy {
+  substance: string;
+  reaction?: string;
+  status?: string;
+  code?: string;
+  codeSystem?: string;
+}
+export interface CcdaMedication {
+  name: string;
+  dose?: string;
+  status?: string;
+  effectiveTime?: string;
+  code?: string;
+  codeSystem?: string;
+}
+export interface CcdaProblem {
+  problem: string;
+  status?: string;
+  onsetDate?: string;
+  code?: string;
+  codeSystem?: string;
+}
+export interface CcdaImmunization {
+  vaccine: string;
+  date?: string;
+  status?: string;
+  code?: string;
+  codeSystem?: string;
+}
+
+export interface CcdaParseResult {
+  allergies: CcdaAllergy[];
+  medications: CcdaMedication[];
+  problems: CcdaProblem[];
+  immunizations: CcdaImmunization[];
+}
+
+/**
+ * C-CDA section identity: the LOINC section `<code>` and the section-level
+ * `templateId` root. Values verified against HL7 C-CDA (STU) supporting guidance.
+ */
+const CCDA_SECTION = {
+  allergies: { loinc: '48765-2', templateRoot: '2.16.840.1.113883.10.20.22.2.6.1' },
+  medications: { loinc: '10160-0', templateRoot: '2.16.840.1.113883.10.20.22.2.1.1' },
+  problems: { loinc: '11450-4', templateRoot: '2.16.840.1.113883.10.20.22.2.5.1' },
+  immunizations: { loinc: '11369-6', templateRoot: '2.16.840.1.113883.10.20.22.2.2.1' },
+} as const;
+
+// C-CDA entry-level template roots used to locate the primary coded element in each section.
+const PROBLEM_OBSERVATION = '2.16.840.1.113883.10.20.22.4.4';
+const ALLERGY_OBSERVATION = '2.16.840.1.113883.10.20.22.4.7';
+const REACTION_OBSERVATION = '2.16.840.1.113883.10.20.22.4.9';
+const MEDICATION_ACTIVITY = '2.16.840.1.113883.10.20.22.4.16';
+const IMMUNIZATION_ACTIVITY = '2.16.840.1.113883.10.20.22.4.52';
+
+/* Namespace-agnostic DOM helpers: C-CDA uses the default `urn:hl7-org:v3` namespace,
+   so elements are matched by local name rather than by qualified name. */
+const childrenByLocal = (el: Element, local: string): Element[] =>
+  Array.from(el.children).filter((c) => c.localName === local);
+
+const descendantsByLocal = (root: Element, local: string): Element[] =>
+  Array.from(root.getElementsByTagName('*')).filter((el) => el.localName === local);
+
+const hasTemplate = (el: Element, root: string): boolean =>
+  childrenByLocal(el, 'templateId').some((t) => t.getAttribute('root') === root);
+
+const statusOf = (el: Element): string | undefined =>
+  childrenByLocal(el, 'statusCode')[0]?.getAttribute('code') ?? undefined;
+
+/** Reads `effectiveTime/@value`, falling back to its `low/@value` (onset). */
+function effectiveTimeOf(el: Element): string | undefined {
+  const et = childrenByLocal(el, 'effectiveTime')[0];
+  if (!et) return undefined;
+  return et.getAttribute('value') ?? childrenByLocal(et, 'low')[0]?.getAttribute('value') ?? undefined;
+}
+
+/** A readable label for a coded element: displayName, then originalText, then the raw code. */
+function resolveName(code: Element | null | undefined): string {
+  if (!code) return '';
+  const display = code.getAttribute('displayName');
+  if (display) return display;
+  const originalText = childrenByLocal(code, 'originalText')[0]?.textContent?.trim();
+  if (originalText) return originalText;
+  return code.getAttribute('code') ?? '';
+}
+
+const codeAttr = (code: Element | null | undefined) => code?.getAttribute('code') ?? undefined;
+const systemAttr = (code: Element | null | undefined) =>
+  code?.getAttribute('codeSystemName') ?? code?.getAttribute('codeSystem') ?? undefined;
+
+/** True when the section's own `<code>`/`templateId` identify it as `spec`. */
+function sectionMatches(section: Element, spec: { loinc: string; templateRoot: string }): boolean {
+  const loinc = childrenByLocal(section, 'code')[0]?.getAttribute('code');
+  if (loinc === spec.loinc) return true;
+  return childrenByLocal(section, 'templateId').some((t) => t.getAttribute('root') === spec.templateRoot);
+}
+
+/** Collects entry elements of `local` tagged with `templateRoot`, falling back to all of `local`. */
+function entriesOf(section: Element, local: string, templateRoot: string): Element[] {
+  const all = descendantsByLocal(section, local);
+  const tagged = all.filter((el) => hasTemplate(el, templateRoot));
+  return tagged.length > 0 ? tagged : all;
+}
+
+function dedupe<T extends Record<string, unknown>>(items: T[], key: (item: T) => string): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const item of items) {
+    const k = key(item);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(item);
+  }
+  return out;
+}
+
+function extractProblems(section: Element): CcdaProblem[] {
+  const problems = entriesOf(section, 'observation', PROBLEM_OBSERVATION).map((obs) => {
+    const value = childrenByLocal(obs, 'value').find((v) => v.getAttribute('code') || v.getAttribute('displayName'));
+    const name = resolveName(value);
+    if (!name) return null;
+    const onset = effectiveTimeOf(obs);
+    const status = statusOf(obs);
+    const code = codeAttr(value);
+    const system = systemAttr(value);
+    return {
+      problem: sanitizeText(name),
+      ...(code ? { code } : {}),
+      ...(system ? { codeSystem: system } : {}),
+      ...(status ? { status } : {}),
+      ...(onset ? { onsetDate: onset } : {}),
+    } satisfies CcdaProblem;
+  });
+  return dedupe(problems.filter((p): p is CcdaProblem => p !== null), (p) => `${p.problem}|${p.code ?? ''}`);
+}
+
+function extractMedications(section: Element): CcdaMedication[] {
+  const meds = entriesOf(section, 'substanceAdministration', MEDICATION_ACTIVITY).map((sa) => {
+    const material = descendantsByLocal(sa, 'manufacturedMaterial')[0];
+    const code = material ? childrenByLocal(material, 'code')[0] : null;
+    const name = resolveName(code);
+    if (!name) return null;
+    const doseQ = childrenByLocal(sa, 'doseQuantity')[0];
+    const doseValue = doseQ?.getAttribute('value');
+    const doseUnit = doseQ?.getAttribute('unit');
+    const dose = doseValue ? `${doseValue}${doseUnit ? ` ${doseUnit}` : ''}` : undefined;
+    const status = statusOf(sa);
+    const effectiveTime = effectiveTimeOf(sa);
+    const codeValue = codeAttr(code);
+    const codeSystem = systemAttr(code);
+    return {
+      name: sanitizeText(name),
+      ...(dose ? { dose: sanitizeText(dose) } : {}),
+      ...(status ? { status } : {}),
+      ...(effectiveTime ? { effectiveTime } : {}),
+      ...(codeValue ? { code: codeValue } : {}),
+      ...(codeSystem ? { codeSystem } : {}),
+    } satisfies CcdaMedication;
+  });
+  return dedupe(meds.filter((m): m is CcdaMedication => m !== null), (m) => `${m.name}|${m.code ?? ''}`);
+}
+
+function extractImmunizations(section: Element): CcdaImmunization[] {
+  const immunizations = entriesOf(section, 'substanceAdministration', IMMUNIZATION_ACTIVITY).map((sa) => {
+    const material = descendantsByLocal(sa, 'manufacturedMaterial')[0];
+    const code = material ? childrenByLocal(material, 'code')[0] : null;
+    const name = resolveName(code);
+    if (!name) return null;
+    const date = effectiveTimeOf(sa);
+    const status = sa.getAttribute('negationInd') === 'true' ? 'not-administered' : statusOf(sa);
+    const codeValue = codeAttr(code);
+    const codeSystem = systemAttr(code);
+    return {
+      vaccine: sanitizeText(name),
+      ...(date ? { date } : {}),
+      ...(status ? { status } : {}),
+      ...(codeValue ? { code: codeValue } : {}),
+      ...(codeSystem ? { codeSystem } : {}),
+    } satisfies CcdaImmunization;
+  });
+  return dedupe(
+    immunizations.filter((i): i is CcdaImmunization => i !== null),
+    (i) => `${i.vaccine}|${i.code ?? ''}`,
+  );
+}
+
+function extractAllergies(section: Element): CcdaAllergy[] {
+  const allergies = entriesOf(section, 'observation', ALLERGY_OBSERVATION).map((obs) => {
+    const playing = descendantsByLocal(obs, 'playingEntity')[0];
+    const substanceCode = playing ? childrenByLocal(playing, 'code')[0] : null;
+    const substance = resolveName(substanceCode);
+    if (!substance) return null;
+    const reactionObs = descendantsByLocal(obs, 'observation').find((o) => hasTemplate(o, REACTION_OBSERVATION));
+    const reaction = reactionObs ? resolveName(childrenByLocal(reactionObs, 'value')[0]) : '';
+    const status = statusOf(obs);
+    const codeValue = codeAttr(substanceCode);
+    const codeSystem = systemAttr(substanceCode);
+    return {
+      substance: sanitizeText(substance),
+      ...(reaction ? { reaction: sanitizeText(reaction) } : {}),
+      ...(status ? { status } : {}),
+      ...(codeValue ? { code: codeValue } : {}),
+      ...(codeSystem ? { codeSystem } : {}),
+    } satisfies CcdaAllergy;
+  });
+  return dedupe(
+    allergies.filter((a): a is CcdaAllergy => a !== null),
+    (a) => `${a.substance}|${a.code ?? ''}`,
+  );
+}
+
+/**
+ * Parses an HL7 C-CDA XML document, extracting the Allergies, Medications,
+ * Problems, and Immunizations sections into structured, sanitized records.
+ *
+ * Sections are located by their LOINC `<code>` or section `templateId`, then the
+ * primary coded element of each entry is read namespace-agnostically. Runs in
+ * the browser (and jsdom) via the DOM `DOMParser`.
+ *
+ * Time O(n) in the number of XML nodes (each section is scanned once); space
+ * O(m) in the number of extracted clinical items.
+ */
+export function parseCCDA(xml: string): CcdaParseResult {
+  if (typeof DOMParser === 'undefined') {
+    throw new Error('C-CDA parsing requires a DOM environment (DOMParser is unavailable).');
+  }
+  const doc = new DOMParser().parseFromString(xml, 'application/xml');
+  if (doc.getElementsByTagName('parsererror').length > 0 || !doc.documentElement) {
+    throw new Error('C-CDA file is not well-formed XML.');
+  }
+  if (doc.documentElement.localName !== 'ClinicalDocument') {
+    throw new Error('Not a C-CDA document: expected a <ClinicalDocument> root element.');
+  }
+
+  const result: CcdaParseResult = { allergies: [], medications: [], problems: [], immunizations: [] };
+  for (const section of descendantsByLocal(doc.documentElement, 'section')) {
+    if (sectionMatches(section, CCDA_SECTION.allergies)) {
+      result.allergies.push(...extractAllergies(section));
+    } else if (sectionMatches(section, CCDA_SECTION.medications)) {
+      result.medications.push(...extractMedications(section));
+    } else if (sectionMatches(section, CCDA_SECTION.problems)) {
+      result.problems.push(...extractProblems(section));
+    } else if (sectionMatches(section, CCDA_SECTION.immunizations)) {
+      result.immunizations.push(...extractImmunizations(section));
+    }
+  }
+  return result;
+}
