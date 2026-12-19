@@ -180,7 +180,7 @@ export function getAttestationSigningKey(): string | null {
 export type DomainCheck =
   | { status: 'official'; hostname: string }
   | { status: 'development'; hostname: string }
-  | { status: 'unofficial'; hostname: string; officialDomains: string[] }
+  | { status: 'unofficial'; hostname: string; officialDomains: string[]; spoofing: boolean }
   | { status: 'insecure'; hostname: string }
   | { status: 'unconfigured'; hostname: string };
 
@@ -192,6 +192,31 @@ export function getOfficialDomains(): string[] {
     .split(',')
     .map((domain) => domain.trim().toLowerCase())
     .filter(Boolean);
+}
+
+/** Detects punycode/IDN labels commonly used for homoglyph spoofing. */
+export function isPunycodeHostname(hostname: string): boolean {
+  return hostname
+    .toLowerCase()
+    .split('.')
+    .some((label) => label.startsWith('xn--'));
+}
+
+/**
+ * Detects punycode or homoglyph/spoofing signals relative to official domains.
+ * Exact official domains are never flagged.
+ */
+export function hasSuspiciousHomoglyph(hostname: string, officialDomains: string[] = getOfficialDomains()): boolean {
+  const normalized = hostname.toLowerCase();
+  if (officialDomains.includes(normalized)) return false;
+  if (/[^\x00-\x7f]/.test(normalized)) return true;
+  if (isPunycodeHostname(normalized)) return true;
+
+  const confusable = (v: string) => v.replace(/[0]/g, 'o').replace(/[1l|]/g, 'i').replace(/[5]/g, 's');
+  return officialDomains.some((domain) => {
+    if (normalized === domain) return false;
+    return confusable(normalized) === confusable(domain);
+  });
 }
 
 /**
@@ -206,7 +231,12 @@ export function checkOfficialDomain(
   if (LOCAL_HOSTS.has(hostname)) return { status: 'development', hostname };
   if (officialDomains.length === 0) return { status: 'unconfigured', hostname };
   if (!officialDomains.includes(hostname)) {
-    return { status: 'unofficial', hostname, officialDomains };
+    return {
+      status: 'unofficial',
+      hostname,
+      officialDomains,
+      spoofing: hasSuspiciousHomoglyph(hostname, officialDomains),
+    };
   }
   if (location.protocol !== 'https:') return { status: 'insecure', hostname };
   return { status: 'official', hostname };

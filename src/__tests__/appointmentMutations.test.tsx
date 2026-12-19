@@ -2,6 +2,7 @@ import React from 'react';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
+  createEncryptedReferralBundle,
   describeCancellationError,
   isSlotTakenError,
   markAppointmentCancelled,
@@ -13,6 +14,7 @@ import type { Appointment } from '@/types';
 
 jest.mock('@/services/api.service', () => ({
   cancelAppointmentWithPenalty: jest.fn(),
+  shareRecord: jest.fn(),
 }));
 
 const base: Appointment = {
@@ -38,6 +40,35 @@ describe('appointment cancellation cache helpers', () => {
     [undefined, false],
   ])('classifies booking slot conflicts: %p', (error, expected) => {
     expect(isSlotTakenError(error)).toBe(expected);
+  });
+
+  describe('encrypted referral bundles', () => {
+    it('grants only selected permissions and encrypts referral metadata', async () => {
+      const keyPair = await crypto.subtle.generateKey(
+        { name: 'ECDH', namedCurve: 'P-256' },
+        true,
+        ['deriveBits'],
+      );
+      const publicKey = await crypto.subtle.exportKey('jwk', keyPair.publicKey);
+      const { shareRecord } = jest.requireMock('@/services/api.service') as {
+        shareRecord: jest.Mock;
+      };
+      shareRecord.mockResolvedValue({ token: 'share-token', expiresAt: '2030-01-01', providerAddress: 'GSPECIALIST' });
+
+      const bundle = await createEncryptedReferralBundle({
+        patientAddress: 'GPATIENT',
+        specialistAddress: 'GSPECIALIST',
+        specialistPublicKey: publicKey,
+        recordIds: ['record-1', 'record-2'],
+        permissions: ['read', 'download'],
+        reason: 'Cardiology review',
+      });
+
+      expect(shareRecord).toHaveBeenCalledTimes(2);
+      expect(shareRecord).toHaveBeenCalledWith('record-1', 'GSPECIALIST', ['read', 'download']);
+      expect(bundle.ciphertext.ciphertext).toBeTruthy();
+      expect(bundle.recordIds).toEqual(['record-1', 'record-2']);
+    });
   });
 
   it('marks only the target appointment cancelled without mutating input', () => {

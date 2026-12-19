@@ -40,13 +40,19 @@ describe('clickjacking prevention headers', () => {
     });
   });
 
-  it.each(SECURE_ROUTES)('denies framing of %s', (_route) => {
+  it.each(SECURE_ROUTES)('denies framing and enforces nonce-based CSP on %s', (_route) => {
     const request = { headers: new TestHeaders() } as unknown as NextRequest;
     const response = middleware(request);
 
+    const csp = response.headers.get('content-security-policy') || '';
+    const nonceMatch = csp.match(/script-src 'self' 'nonce-([^']+)'/);
+
     expect(response.headers.get('x-frame-options')).toBe('DENY');
-    expect(response.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+    expect(csp).toContain("frame-ancestors 'none'");
     expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(nonceMatch).not.toBeNull();
+    // 16 random bytes => 24-char base64 nonce (128-bit)
+    expect(Buffer.from(nonceMatch![1], 'base64')).toHaveLength(16);
   });
 
   it('declares X-Frame-Options DENY for every path in next.config.mjs', () => {

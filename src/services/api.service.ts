@@ -153,8 +153,17 @@ export const fetchRecordsPaginated = (patientAddress: string, cursor?: string, l
  * @returns The generated {@link ShareToken}.
  * @throws {ApiError} On network failure or non-2xx response.
  */
-export const shareRecord = (recordId: string, providerAddress: string) =>
-  api.post<ShareToken>(`/records/${recordId}/share`, { providerAddress }).then((r) => r.data);
+export const shareRecord = (
+  recordId: string,
+  providerAddress: string,
+  permissions?: ('read' | 'download' | 'share')[],
+) =>
+  api
+    .post<ShareToken>(
+      `/records/${recordId}/share`,
+      permissions ? { providerAddress, permissions } : { providerAddress },
+    )
+    .then((r) => r.data);
 
 // Doctors & Slots
 

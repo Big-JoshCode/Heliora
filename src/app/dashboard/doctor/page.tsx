@@ -7,12 +7,7 @@ import { useInfiniteQuery } from '@tanstack/react-query';
 import { fetchDoctorPatientsPaginated } from '@/services/api.service';
 import { useWalletStore } from '@/store/useWalletStore';
 import {
-  Users,
-  FileText,
-  CheckCircle2,
-  Clock,
   ChevronRight,
-  TrendingUp,
   PlusCircle,
   AlertCircle,
   Activity,
@@ -24,6 +19,10 @@ import {
   MoreHorizontal,
   Loader2,
 } from 'lucide-react';
+import DoctorMetrics, {
+  type DoctorMetricsData,
+} from '@/components/doctor/DoctorMetrics';
+import { EventType, type ContractEvent } from '@/lib/contractEventListener';
 import { KpiSkeleton } from '@/components/ui/KpiSkeleton';
 import { DashboardSkeleton } from '@/components/ui/DashboardSkeleton';
 import { AppointmentSkeleton } from '@/components/ui/AppointmentSkeleton';
@@ -31,67 +30,25 @@ import AvailabilityConfig from '@/components/doctor/AvailabilityConfig';
 import ScheduleTemplateBuilder from '@/components/doctor/ScheduleTemplateBuilder';
 import ResidentSupervision from '@/components/doctor/ResidentSupervision';
 
-/* ─── Sparkline ─────────────────────────────────────────────────── */
-function Sparkline({ values, color }: { values: number[]; color: string }) {
-  const max = Math.max(...values);
-  const min = Math.min(...values);
-  const range = max - min || 1;
-  const h = 28;
-  const w = 56;
-  const step = w / (values.length - 1);
-  const pts = values.map((v, i) => `${i * step},${h - ((v - min) / range) * h}`).join(' ');
-  return (
-    <svg width={w} height={h} className="overflow-visible" aria-hidden="true">
-      <polyline
-        points={pts}
-        fill="none"
-        stroke={color}
-        strokeWidth="1.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        opacity="0.8"
-      />
-    </svg>
-  );
-}
-
 /* ─── Data ──────────────────────────────────────────────────────── */
-const kpis = [
+const doctorMetrics: DoctorMetricsData = {
+  patientsSeen: 124,
+  averageCallDurationMinutes: 28,
+  earningsXlm: 8420,
+  rating: 4.8,
+  consultationsCompleted: [3, 5, 4, 7, 6, 8, 5],
+};
+
+const completionEvents: ContractEvent[] = [
   {
-    icon: Users,
-    label: 'Active Patients',
-    value: '18',
-    trend: 'up',
-    change: '+3',
-    sub: 'this week',
-    spark: [10, 11, 12, 14, 14, 16, 17, 18],
-  },
-  {
-    icon: FileText,
-    label: 'Records Today',
-    value: '7',
-    trend: null,
-    change: null,
-    sub: '3 pending',
-    spark: [3, 5, 4, 6, 5, 7, 6, 7],
-  },
-  {
-    icon: CheckCircle2,
-    label: 'Total Verified',
-    value: '142',
-    trend: 'up',
-    change: '+7',
-    sub: 'this month',
-    spark: [120, 124, 126, 130, 134, 136, 140, 142],
-  },
-  {
-    icon: Clock,
-    label: 'Pending Actions',
-    value: '4',
-    trend: 'down',
-    change: '−2',
-    sub: '2 urgent',
-    spark: [8, 7, 6, 6, 5, 5, 5, 4],
+    id: 'consultation-completed-1',
+    type: EventType.ConsultationCompleted,
+    contractId: 'CHELIORA',
+    ledgerSequence: 123456,
+    transactionHash: '0f3a7c',
+    timestamp: 1765933200000,
+    data: {},
+    processedAt: 1765933200000,
   },
 ];
 
@@ -252,50 +209,12 @@ export default function DoctorDashboard() {
         </div>
       )}
 
-      {/* ── KPI cards ────────────────────────────────────────────── */}
+      {/* ── Doctor metrics ───────────────────────────────────────── */}
       {patientsLoading ? (
         <KpiSkeleton count={4} />
       ) : (
-        <div className="grid grid-cols-2 xl:grid-cols-4 gap-4 mb-6">
-          {kpis.map((k, i) => (
-            <div
-              key={i}
-              className="rounded-[14px] p-5"
-              style={{ background: 'var(--bg-card)', border: '1px solid rgba(255,255,255,0.07)' }}
-            >
-              <div className="flex items-start justify-between mb-4">
-                <div
-                  className="w-8 h-8 rounded-[9px] flex items-center justify-center"
-                  style={{
-                    background: 'rgba(0,200,150,0.1)',
-                    border: '1px solid rgba(0,200,150,0.12)',
-                  }}
-                >
-                  <k.icon className="w-4 h-4" style={{ color: '#00C896' }} />
-                </div>
-                <Sparkline values={k.spark} color={k.trend === 'down' ? '#F87171' : '#00C896'} />
-              </div>
-              <p className="text-2xl font-bold tracking-tight text-text-1">{k.value}</p>
-              <p className="text-xs text-text-3 mt-0.5">{k.label}</p>
-              <div className="flex items-center gap-1 mt-2">
-                {k.trend === 'up' && (
-                  <TrendingUp className="w-3 h-3" style={{ color: '#00C896' }} />
-                )}
-                {k.trend === 'down' && (
-                  <TrendingUp className="w-3 h-3 rotate-180" style={{ color: '#F87171' }} />
-                )}
-                {k.change && (
-                  <span
-                    className="text-2xs font-semibold"
-                    style={{ color: k.trend === 'up' ? '#00C896' : '#F87171' }}
-                  >
-                    {k.change}
-                  </span>
-                )}
-                <span className="text-2xs text-text-3">{k.sub}</span>
-              </div>
-            </div>
-          ))}
+        <div className="mb-6">
+          <DoctorMetrics metrics={doctorMetrics} completionEvents={completionEvents} />
         </div>
       )}
 

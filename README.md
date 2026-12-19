@@ -99,6 +99,9 @@ Full API reference documenting all endpoints, request/response shapes, and authe
 
 📄 [`docs/api.md`](./docs/api.md)
 
+Clinical safety, openFDA integration, override audit, and emergency escalation:
+📄 [`docs/clinical-safety.md`](./docs/clinical-safety.md)
+
 ### Quick Overview
 
 | Endpoint Group | Base Path | Auth |
@@ -120,6 +123,10 @@ Cipher suites (AES-GCM, ML-KEM-768 hybrid KEM, Ed25519, ML-DSA, Poseidon), key m
 ## Telemedicine & WebRTC Architecture
 
 Signaling/ICE sequence, dual-consent transcription, adaptive bitrate, background blur, noise cancellation, firewall ports, and troubleshooting: 📄 [`docs/telemedicine-architecture.md`](./docs/telemedicine-architecture.md)
+
+## Offline-First Architecture
+
+Clinical outbox state machine, IndexedDB stores/migrations, and background sync fallbacks: 📄 [`docs/offline-architecture.md`](./docs/offline-architecture.md)
 
 ## Switching to Mainnet
 
