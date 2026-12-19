@@ -354,6 +354,77 @@ export function createMemoryArtifactProvider(): ArtifactStorageProvider {
 
 
 
+/* ── Local data purge / factory reset (#368) ─────────────────────── */
+
+const KNOWN_INDEXED_DB_NAMES = [KEY_DB, ARTIFACT_DB, 'heliora-offline-records'];
+
+export async function purgeLocalData(): Promise<void> {
+  if (typeof window === 'undefined') return;
+
+  // Best-effort: unregister service workers so offline caches stop being served.
+  if ('serviceWorker' in navigator) {
+    try {
+      const registrations = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(registrations.map((r) => r.unregister()));
+    } catch {
+      // ignore
+    }
+  }
+
+  // Best-effort: clear Cache Storage entries.
+  if ('caches' in window) {
+    try {
+      const names = await caches.keys();
+      await Promise.all(names.map((name) => caches.delete(name)));
+    } catch {
+      // ignore
+    }
+  }
+
+  // Clear web storage (includes auth/wallet persisted state and encrypted record slots).
+  try {
+    window.localStorage.clear();
+  } catch {
+    // ignore
+  }
+  try {
+    window.sessionStorage.clear();
+  } catch {
+    // ignore
+  }
+
+  // Delete IndexedDB databases (keys, artifacts, offline records, and any others).
+  const dbNames = new Set<string>(KNOWN_INDEXED_DB_NAMES);
+  if (typeof indexedDB !== 'undefined' && typeof (indexedDB as IDBFactory & { databases?: () => Promise<Array<{ name?: string }>> }).databases === 'function') {
+    try {
+      const dbs = await (indexedDB as IDBFactory & { databases: () => Promise<Array<{ name?: string }>> }).databases();
+      for (const db of dbs) {
+        if (db.name) dbNames.add(db.name);
+      }
+    } catch {
+      // indexedDB.databases() not supported; fall back to known names.
+    }
+  }
+
+  if (typeof indexedDB === 'undefined') return;
+
+  await Promise.all(
+    Array.from(dbNames).map(
+      (name) =>
+        new Promise<void>((resolve) => {
+          try {
+            const req = indexedDB.deleteDatabase(name);
+            req.onsuccess = () => resolve();
+            req.onerror = () => resolve();
+            req.onblocked = () => resolve();
+          } catch {
+            resolve();
+          }
+        }),
+    ),
+  );
+}
+
 /* ── Record Versioning & Amendment History Store (#290) ──────────── */
 
 export type AmendableRecordField = 'notes' | 'diagnosis' | 'prescription' | 'addendum';

@@ -121,6 +121,10 @@ Cipher suites (AES-GCM, ML-KEM-768 hybrid KEM, Ed25519, ML-DSA, Poseidon), key m
 
 Signaling/ICE sequence, dual-consent transcription, adaptive bitrate, background blur, noise cancellation, firewall ports, and troubleshooting: 📄 [`docs/telemedicine-architecture.md`](./docs/telemedicine-architecture.md)
 
+## Offline-First Architecture
+
+Clinical outbox state machine, IndexedDB stores/migrations, and background sync fallbacks: 📄 [`docs/offline-architecture.md`](./docs/offline-architecture.md)
+
 ## Switching to Mainnet
 
 To point the frontend at the Stellar mainnet, update these variables in `.env.local`:
