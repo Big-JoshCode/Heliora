@@ -7,7 +7,7 @@ import { sessionSync, type SessionEvent } from '@/lib/sessionSync';
 export function useSessionSync() {
   const router = useRouter();
   const { publicKey, disconnect } = useWalletStore();
-  const { clearAuth } = useAuthStore();
+  const { clearAuth, lockSession, setLastActivityAt } = useAuthStore();
 
   useEffect(() => {
     const handleSessionEvent = (event: SessionEvent) => {
@@ -26,18 +26,23 @@ export function useSessionSync() {
           break;
 
         case 'SESSION_TIMEOUT':
-          clearAuth();
-          disconnect();
-          router.replace('/login');
+          // Lock the active session after inactivity instead of dropping it silently.
+          // The Session Locked modal requires wallet re-sign to continue.
+          if (useAuthStore.getState().walletAddress && !useAuthStore.getState().isLocked) {
+            lockSession();
+          }
           break;
       }
     };
 
     sessionSync.initialize(handleSessionEvent);
+    setLastActivityAt(sessionSync.getLastActivityAt());
 
     // Reset inactivity timer on user interaction
     const resetTimer = () => {
+      if (useAuthStore.getState().isLocked) return;
       sessionSync.resetInactivityTimer(handleSessionEvent);
+      setLastActivityAt(sessionSync.getLastActivityAt());
     };
 
     document.addEventListener('mousemove', resetTimer);
@@ -50,5 +55,5 @@ export function useSessionSync() {
       document.removeEventListener('keydown', resetTimer);
       document.removeEventListener('click', resetTimer);
     };
-  }, [publicKey, router, disconnect, clearAuth]);
+  }, [publicKey, router, disconnect, clearAuth, lockSession, setLastActivityAt]);
 }

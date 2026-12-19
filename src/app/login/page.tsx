@@ -26,7 +26,7 @@ import { isShieldCompromised } from '@/lib/antiPhishing';
 import { ROLE_DASHBOARD_MAP } from '@/hooks/useRoleRedirect';
 import AntiPhishingShield from '@/components/auth/AntiPhishingShield';
 import OfficialDomainBanner from '@/components/auth/OfficialDomainBanner';
-import { verifyStrictSep10Challenge } from '@/lib/sep10';
+import { RateLimitError, parseRetryAfter, verifyStrictSep10Challenge } from '@/lib/sep10';
 
 /**
  * Strict SEP-10 challenge validator for login authentication (#194).
@@ -111,6 +111,9 @@ export default function LoginPage() {
   const [connecting, setConnecting] = useState<string | null>(null);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [lastWallet, setLastWallet] = useState<string | null>(null);
+  const [cooldownUntil, setCooldownUntil] = useState<number | null>(null);
+  const [cooldownSeconds, setCooldownSeconds] = useState(0);
+  const [failedAttempts, setFailedAttempts] = useState(0);
   const [shieldKey, setShieldKey] = useState(publicKey ?? '');
   const trimmedShieldKey = shieldKey.trim();
   const shieldKeyValid = StrKey.isValidEd25519PublicKey(trimmedShieldKey);
@@ -128,19 +131,61 @@ export default function LoginPage() {
     }
   }, [publicKey, walletRole, router]);
 
+  useEffect(() => {
+    if (!cooldownUntil) {
+      setCooldownSeconds(0);
+      return;
+    }
+    const tick = () => {
+      const remaining = Math.max(0, Math.ceil((cooldownUntil - Date.now()) / 1000));
+      setCooldownSeconds(remaining);
+      if (remaining <= 0) setCooldownUntil(null);
+    };
+    tick();
+    const id = window.setInterval(tick, 250);
+    return () => window.clearInterval(id);
+  }, [cooldownUntil]);
+
+  function startCooldown(retryAfterMs: number | null | undefined) {
+    const attempts = failedAttempts + 1;
+    setFailedAttempts(attempts);
+    const fallbackMs = Math.min(1000 * 2 ** Math.max(0, attempts - 1), 30000);
+    const ms = Math.max(retryAfterMs ?? 0, fallbackMs);
+    setCooldownUntil(Date.now() + ms);
+  }
+
   function handleRoleSelect(role: Role) {
     setSelectedRole(role);
     setStep('wallet');
   }
 
   async function handleWalletConnect(walletId: string) {
+    if (cooldownSeconds > 0) return;
     setConnecting(walletId);
     setConnectError(null);
     setLastWallet(walletId);
     try {
       await new Promise((r) => setTimeout(r, 1800));
+      setFailedAttempts(0);
       router.push(selectedRole === 'DOCTOR' ? '/dashboard/doctor' : '/dashboard/patient');
     } catch (err) {
+      const retryAfterMs =
+        err instanceof RateLimitError
+          ? err.retryAfterMs
+          : typeof (err as { retryAfterMs?: unknown })?.retryAfterMs === 'number'
+            ? ((err as { retryAfterMs: number }).retryAfterMs)
+            : parseRetryAfter((err as { response?: { headers?: Record<string, string> } })?.response?.headers?.['retry-after']);
+      const status = (err as { status?: number })?.status;
+      if (status === 429 || err instanceof RateLimitError || retryAfterMs !== null) {
+        startCooldown(retryAfterMs);
+      } else {
+        // Exponential backoff for repeated failed signature/connection attempts.
+        const attempts = failedAttempts + 1;
+        setFailedAttempts(attempts);
+        if (attempts >= 2) {
+          startCooldown(Math.min(1000 * 2 ** (attempts - 2), 30000));
+        }
+      }
       const message =
         err instanceof Error && err.message
           ? err.message
@@ -409,13 +454,20 @@ export default function LoginPage() {
                   </div>
                   <button
                     onClick={() => lastWallet && handleWalletConnect(lastWallet)}
+                    disabled={cooldownSeconds > 0}
                     aria-label="Retry wallet connection"
-                    className="text-xs font-semibold ml-3 shrink-0 transition-colors hover:opacity-80"
+                    className="text-xs font-semibold ml-3 shrink-0 transition-colors hover:opacity-80 disabled:opacity-50 disabled:cursor-not-allowed"
                     style={{ color: '#00C896' }}
                   >
-                    Retry
+                    {cooldownSeconds > 0 ? `Retry in ${cooldownSeconds}s` : 'Retry'}
                   </button>
                 </div>
+              )}
+
+              {cooldownSeconds > 0 && (
+                <p className="text-xs text-amber-400 mb-3" role="status" aria-live="polite">
+                  Too many attempts. Please wait {cooldownSeconds}s before trying again.
+                </p>
               )}
 
               {shieldBlocked && (
@@ -429,7 +481,7 @@ export default function LoginPage() {
                   <button
                     key={wallet.id}
                     onClick={() => handleWalletConnect(wallet.id)}
-                    disabled={!!connecting || shieldBlocked}
+                    disabled={!!connecting || shieldBlocked || cooldownSeconds > 0}
                     aria-label={`Connect with ${wallet.label}`}
                     className="w-full text-left rounded-[12px] p-4 flex items-center justify-between transition-all duration-150 group disabled:opacity-50 disabled:cursor-not-allowed"
                     style={{

@@ -66,6 +66,8 @@ const nextConfig = {
   // Linting runs as a separate CI step (`npm run lint`); Next's bundled
   // ESLint integration uses options removed from the installed ESLint version.
   eslint: { ignoreDuringBuilds: true },
+  // Required for Subresource Integrity on Next.js static chunks.
+  crossOrigin: 'anonymous',
   images: {
     remotePatterns: [
       {
@@ -75,6 +77,9 @@ const nextConfig = {
     ],
   },
   experimental: {
+    sri: {
+      algorithm: 'sha384',
+    },
     optimizePackageImports: [
       '@stellar/stellar-sdk',
       'lucide-react',

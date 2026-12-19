@@ -5,6 +5,7 @@ import { useState, useEffect, type ReactNode } from 'react';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { ToastProvider } from '@/components/ui/Toast';
 import OfflineBanner from '@/components/ui/OfflineBanner';
+import SessionLockedModal from '@/components/auth/SessionLockedModal';
 import { useAuthStore } from '@/store/authStore';
 import { setSentryUser, clearSentryUser } from '@/lib/sentry';
 import { useSessionSync } from '@/hooks/useSessionSync';
@@ -64,6 +65,7 @@ export function Providers({ children }: { children: ReactNode }) {
           <ServiceWorkerRegistration />
           <SentryUserSync />
           <SessionSyncProvider />
+          <SessionLockedModal />
           <QueryCacheCleanup />
           {children}
         </ToastProvider>
