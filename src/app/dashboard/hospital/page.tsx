@@ -32,6 +32,7 @@ import ProtectedRoute from '@/components/auth/ProtectedRoute';
 import NoShowDisputes from '@/components/disputes/NoShowDisputes';
 import AuditTrailVerifier from '@/components/audit/AuditTrailVerifier';
 import MultisigStaging from '@/components/wallet/MultisigStaging';
+import BedOccupancyTracker from '@/components/hospital/BedOccupancyTracker';
 import {
   fetchHospitalMetrics,
   fetchStaff,
@@ -393,6 +394,9 @@ function HospitalDashboardContent() {
           ))}
         </div>
       )}
+
+      {/* ── Bed occupancy & ER capacity tracker (#324) ───────── */}
+      <BedOccupancyTracker />
 
       {/* ── Tab navigation ───────────────────────────────────── */}
       <div
