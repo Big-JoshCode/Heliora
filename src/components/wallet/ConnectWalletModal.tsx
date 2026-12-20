@@ -9,6 +9,7 @@ import { checkFreighterNetworkMismatch, type NetworkMismatchResult } from '@/lib
 import type { UserRole } from '@/types';
 import type { WalletType } from '@/lib/wallet/adapters';
 import api from '@/services/api.service';
+import { useFocusTrap } from '@/hooks/useFocusTrap';
 
 interface Props {
   onClose: () => void;
@@ -17,51 +18,51 @@ interface Props {
 
 type WalletOption = 'freighter' | 'albedo' | 'ledger' | 'xbull' | 'lobstr' | 'walletconnect';
 
-function useFocusTrap(ref: React.RefObject<HTMLElement | null>, onClose: () => void) {
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
+// function useFocusTrap(ref: React.RefObject<HTMLElement | null>, onClose: () => void) {
+//   useEffect(() => {
+//     const el = ref.current;
+//     if (!el) return;
 
-    const focusableSelector =
-      'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
-    const previouslyFocused = document.activeElement as HTMLElement | null;
+//     const focusableSelector =
+//       'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
+//     const previouslyFocused = document.activeElement as HTMLElement | null;
 
-    const focusables = () => el.querySelectorAll<HTMLElement>(focusableSelector);
-    const first = () => focusables()[0];
+//     const focusables = () => el.querySelectorAll<HTMLElement>(focusableSelector);
+//     const first = () => focusables()[0];
 
-    first()?.focus();
+//     first()?.focus();
 
-    function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-        return;
-      }
-      if (e.key !== 'Tab') return;
+//     function handleKeyDown(e: KeyboardEvent) {
+//       if (e.key === 'Escape') {
+//         e.preventDefault();
+//         onClose();
+//         return;
+//       }
+//       if (e.key !== 'Tab') return;
 
-      const f = focusables();
-      if (f.length === 0) return;
+//       const f = focusables();
+//       if (f.length === 0) return;
 
-      if (e.shiftKey) {
-        if (document.activeElement === f[0]) {
-          e.preventDefault();
-          f[f.length - 1]?.focus();
-        }
-      } else {
-        if (document.activeElement === f[f.length - 1]) {
-          e.preventDefault();
-          f[0]?.focus();
-        }
-      }
-    }
+//       if (e.shiftKey) {
+//         if (document.activeElement === f[0]) {
+//           e.preventDefault();
+//           f[f.length - 1]?.focus();
+//         }
+//       } else {
+//         if (document.activeElement === f[f.length - 1]) {
+//           e.preventDefault();
+//           f[0]?.focus();
+//         }
+//       }
+//     }
 
-    el.addEventListener('keydown', handleKeyDown);
-    return () => {
-      el.removeEventListener('keydown', handleKeyDown);
-      previouslyFocused?.focus();
-    };
-  }, [ref, onClose]);
-}
+//     el.addEventListener('keydown', handleKeyDown);
+//     return () => {
+//       el.removeEventListener('keydown', handleKeyDown);
+//       previouslyFocused?.focus();
+//     };
+//   }, [ref, onClose]);
+// }
 
 export default function ConnectWalletModal({ onClose, autoFundTestnet = false }: Props) {
   const { setWallet, network } = useWalletStore();
@@ -72,20 +73,20 @@ export default function ConnectWalletModal({ onClose, autoFundTestnet = false }:
   const [ledgerSupported, setLedgerSupported] = useState(true);
   const [fundingStatus, setFundingStatus] = useState<string | null>(null);
   const [networkMismatch, setNetworkMismatch] = useState<NetworkMismatchResult | null>(null);
-  const modalRef = useRef<HTMLDivElement>(null);
+  // const modalRef = useRef<HTMLDivElement>(null);
 
-  useFocusTrap(modalRef, onClose);
+  // useFocusTrap(modalRef, onClose);
 
   useEffect(() => {
     void ledgerHardwareWallet.checkWebUSBSupport().then(setLedgerSupported);
   }, []);
-
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    },
-    [onClose],
-  );
+const modalRef = useFocusTrap<HTMLDivElement>(true, onClose);
+  // const handleKeyDown = useCallback(
+  //   (e: React.KeyboardEvent) => {
+  //     if (e.key === 'Escape') onClose();
+  //   },
+  //   [onClose],
+  // );
 
   async function handleWalletConnect(walletType: WalletType) {
     setLoading(walletType as WalletOption);
@@ -190,7 +191,6 @@ export default function ConnectWalletModal({ onClose, autoFundTestnet = false }:
       role="dialog"
       aria-modal="true"
       aria-labelledby="connect-wallet-title"
-      onKeyDown={handleKeyDown}
     >
       <div ref={modalRef} className="bg-white rounded-xl shadow-xl w-full max-w-sm p-6">
         <div className="flex justify-between items-center mb-4">
