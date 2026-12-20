@@ -8,7 +8,7 @@ jest.mock('@sentry/nextjs', () => ({
   init: jest.fn(),
 }));
 
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import EncounterNotes from '@/components/consultation/EncounterNotes';
 import { createMemoryKeyProvider } from '@/lib/encryptedLocalStore';
@@ -29,6 +29,11 @@ import {
   saveEncounterNoteWithConflictCheck,
   type EncounterNoteApi,
 } from '@/services/appointmentMutations';
+import {
+  listClinicalResolutionAudit,
+  setClinicalSyncPolicy,
+} from '@/lib/clinicalOutbox';
+import { useWalletStore } from '@/store/useWalletStore';
 import type { EncounterNote } from '@/types';
 
 const note = (content: string, updatedAt: string): EncounterNote => ({
@@ -68,8 +73,18 @@ describe('SOAP note structure (#266)', () => {
 /* ── Debounce timing ────────────────────────────────────────────── */
 
 describe('auto-save scheduler timing (#266)', () => {
-  beforeEach(() => jest.useFakeTimers());
-  afterEach(() => jest.useRealTimers());
+  beforeEach(() => {
+    cleanup();
+    jest.useFakeTimers();
+    useWalletStore.getState().disconnect();
+    localStorage.clear();
+  });
+  afterEach(() => {
+    cleanup();
+    jest.useRealTimers();
+    useWalletStore.getState().disconnect();
+    localStorage.clear();
+  });
 
   it('uses 3 s for IndexedDB and 30 s for the backend', () => {
     expect(LOCAL_AUTOSAVE_DELAY_MS).toBe(3_000);
@@ -259,7 +274,14 @@ describe('EncounterNotes auto-save (#266)', () => {
     return store;
   }
 
-  function renderNotes(opts: { remote: EncounterNote | null; draft?: SoapDraft | null; save?: EncounterNoteApi['save'] }) {
+  function renderNotes(opts: {
+    remote: EncounterNote | null;
+    draft?: SoapDraft | null;
+    save?: EncounterNoteApi['save'];
+    owner?: string;
+  }) {
+    if (opts.owner) useWalletStore.getState().setWallet(opts.owner);
+    else useWalletStore.getState().disconnect();
     let remote = opts.remote;
     const noteApi = {
       fetch: jest.fn(async () => remote),
@@ -342,6 +364,61 @@ describe('EncounterNotes auto-save (#266)', () => {
     expect(status()).toHaveAttribute('data-status', 'conflict');
     expect(noteApi.save).not.toHaveBeenCalled();
     expect(screen.getByLabelText('Assessment')).toHaveValue('My assessment');
+  });
+
+  it('automatically keeps the server version and audits discarded clinical notes', async () => {
+    await setClinicalSyncPolicy('GDOCTOR', 'server_wins');
+    useWalletStore.getState().setWallet('GDOCTOR');
+    const draft: SoapDraft = {
+      note: { subjective: 'local clinical note', objective: '', assessment: '', plan: '' },
+      baseUpdatedAt: 't1',
+      savedAt: '2026-12-01T10:00:00.000Z',
+      dirty: true,
+    };
+    renderNotes({
+      remote: note('## Subjective\nserver clinical note', 't2'),
+      draft,
+      owner: 'GDOCTOR',
+    });
+
+    await waitFor(() => expect(screen.getByLabelText('Subjective')).toHaveValue('server clinical note'));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/discarded clinical notes/i);
+    const audit = await listClinicalResolutionAudit('GDOCTOR');
+    expect(audit).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ policy: 'server_wins', discardedClinicalNotes: true }),
+      ]),
+    );
+  });
+
+  it('automatically keeps the client version against the latest server version', async () => {
+    await setClinicalSyncPolicy('GDOCTOR', 'client_wins');
+    useWalletStore.getState().setWallet('GDOCTOR');
+    const draft: SoapDraft = {
+      note: { subjective: 'local clinical note', objective: '', assessment: '', plan: '' },
+      baseUpdatedAt: 't1',
+      savedAt: '2026-12-01T10:00:00.000Z',
+      dirty: true,
+    };
+    const { noteApi } = renderNotes({
+      remote: note('## Subjective\nserver clinical note', 't2'),
+      draft,
+      owner: 'GDOCTOR',
+    });
+
+    await waitFor(() => expect(noteApi.save).toHaveBeenCalledTimes(1));
+    expect(noteApi.save).toHaveBeenCalledWith(
+      'appt-1',
+      expect.stringContaining('local clinical note'),
+      { expectedUpdatedAt: 't2' },
+    );
+    expect(await screen.findByRole('alert')).toHaveTextContent(/discarded clinical notes/i);
+    const audit = await listClinicalResolutionAudit('GDOCTOR');
+    expect(audit).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ policy: 'client_wins', discardedClinicalNotes: true }),
+      ]),
+    );
   });
 
   it('"Keep my version" overwrites against the latest remote version', async () => {

@@ -5,8 +5,14 @@ import {
   cancelAppointmentWithPenalty,
   rescheduleAppointment,
   shareRecord,
+  submitAnonymousReview,
   type ApiError,
 } from '@/services/api.service';
+import {
+  enqueueReviewReceipt,
+  listQueuedReviewReceipts,
+  removeQueuedReviewReceipt,
+} from '@/lib/reviewOutbox';
 import {
   encryptForReferralOwner,
   type PreCiphertext,
@@ -23,6 +29,51 @@ import {
   type TransactionSigner,
 } from '@/lib/stellar';
 import type { Appointment } from '@/types';
+
+export type ReviewSubmissionStatus = 'submitted' | 'queued';
+
+function isNetworkUnavailable(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as Partial<ApiError>;
+  return (
+    candidate.status === 0 ||
+    candidate.code === 'ERR_NETWORK' ||
+    candidate.code === 'ECONNABORTED' ||
+    candidate.code === 'ETIMEDOUT'
+  );
+}
+
+/** Submits a signed review or queues it securely while the client is offline. */
+export async function submitReviewWithOutbox(
+  receipt: string,
+  online: boolean,
+): Promise<ReviewSubmissionStatus> {
+  if (!online) {
+    await enqueueReviewReceipt(receipt);
+    return 'queued';
+  }
+  try {
+    await submitAnonymousReview(receipt);
+    return 'submitted';
+  } catch (error) {
+    if (!isNetworkUnavailable(error)) throw error;
+    await enqueueReviewReceipt(receipt);
+    return 'queued';
+  }
+}
+
+/** Flushes queued receipts in order and removes each only after server success. */
+export async function flushReviewOutbox(): Promise<number> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return 0;
+  const receipts = await listQueuedReviewReceipts();
+  let submitted = 0;
+  for (const item of receipts) {
+    await submitAnonymousReview(item.receipt);
+    await removeQueuedReviewReceipt(item.id);
+    submitted += 1;
+  }
+  return submitted;
+}
 
 /** Mutation key shared by every in-flight cancellation, used to coordinate refetches. */
 export const CANCEL_APPOINTMENT_MUTATION_KEY = ['appointments', 'cancel'] as const;

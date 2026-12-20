@@ -429,8 +429,12 @@ export interface AppointmentAttendance {
   /** Daily meeting-token `user_id` (UUID, max 36 chars) issued to the patient. */
   patientUserId: string;
   participants: DailyParticipant[];
+  /** Escrow identifier attached by the dispute service when available. */
+  escrowId?: string;
   /** Set once the arbitration contract has refunded the patient. */
   refundTxHash?: string;
+  /** Set once an arbitrator has resolved this escrow. */
+  resolutionTxHash?: string;
 }
 
 export type AttendanceVerdict = 'PENDING' | 'DOCTOR_NO_SHOW' | 'PATIENT_NO_SHOW' | 'ATTENDED';

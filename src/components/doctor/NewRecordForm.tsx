@@ -43,6 +43,7 @@ import {
   setClinicalOutboxStatus,
   type ClinicalOutboxItem,
 } from '@/lib/clinicalOutbox';
+import SyncSettingsModal from '@/components/doctor/SyncSettingsModal';
 
 interface Props {
   patientAddress: string;
@@ -85,6 +86,7 @@ export default function NewRecordForm({
   const [claimExpiryHours, setClaimExpiryHours] = useState<number>(72);
   const [outbox, setOutbox] = useState<ClinicalOutboxItem[]>([]);
   const [outboxOpen, setOutboxOpen] = useState(false);
+  const [syncSettingsOpen, setSyncSettingsOpen] = useState(false);
   const [isSyncingOutbox, setIsSyncingOutbox] = useState(false);
   const syncingOutboxRef = useRef(false);
 
@@ -519,7 +521,7 @@ export default function NewRecordForm({
         />
       </div>
 
-      <div className="flex justify-end">
+      <div className="flex justify-end gap-4">
         <button
           type="button"
           onClick={() => {
@@ -530,7 +532,19 @@ export default function NewRecordForm({
         >
           Clinical outbox ({outbox.filter((item) => item.status !== 'synced').length} pending)
         </button>
+        <button
+          type="button"
+          disabled={!publicKey}
+          onClick={() => setSyncSettingsOpen(true)}
+          className="text-xs text-text-2 underline disabled:opacity-50"
+        >
+          Sync settings
+        </button>
       </div>
+
+      {syncSettingsOpen && publicKey && (
+        <SyncSettingsModal owner={publicKey} onClose={() => setSyncSettingsOpen(false)} />
+      )}
 
       {outboxOpen && (
         <div

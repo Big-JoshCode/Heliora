@@ -29,7 +29,7 @@ import {
 import { KpiSkeleton } from '@/components/ui/KpiSkeleton';
 import { useWalletStore } from '@/store/useWalletStore';
 import ProtectedRoute from '@/components/auth/ProtectedRoute';
-import NoShowDisputes from '@/components/disputes/NoShowDisputes';
+import DisputeResolutionPanel from '@/components/disputes/DisputeResolutionPanel';
 import AuditTrailVerifier from '@/components/audit/AuditTrailVerifier';
 import MultisigStaging from '@/components/wallet/MultisigStaging';
 import BedOccupancyTracker from '@/components/hospital/BedOccupancyTracker';
@@ -907,7 +907,9 @@ function HospitalDashboardContent() {
       {/* ══════════════════════════════════════════════════════════
           Disputes tab — missed telemedicine consultations
           ══════════════════════════════════════════════════════════ */}
-      {activeTab === 'disputes' && publicKey && <NoShowDisputes hospitalAddress={publicKey} />}
+      {activeTab === 'disputes' && publicKey && (
+        <DisputeResolutionPanel hospitalAddress={publicKey} />
+      )}
 
       {/* ══════════════════════════════════════════════════════════
           Audit Trail tab — Merkle inclusion proofs anchored to Stellar

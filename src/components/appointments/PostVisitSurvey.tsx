@@ -1,10 +1,12 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { CheckCircle2, Loader2, ShieldCheck, X } from 'lucide-react';
 import type { Appointment } from '@/types';
 import { useFocusTrap } from '@/hooks/useFocusTrap';
 import { blindMessage, buildReceipt, serializeReceipt, unblindSignature, verifySignature } from '@/lib/blindSignature';
+import { flushReviewOutbox, submitReviewWithOutbox } from '@/services/appointmentMutations';
+import { useToast } from '@/hooks/useToast';
 
 interface Props {
   appointment: Appointment;
@@ -13,11 +15,32 @@ interface Props {
 
 export default function PostVisitSurvey({ appointment, onClose }: Props) {
   const modalRef = useFocusTrap<HTMLDivElement>(true, onClose);
+  const { toast } = useToast();
   const [rating, setRating] = useState(5);
   const [feedback, setFeedback] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<string | null>(null);
+  const [submissionStatus, setSubmissionStatus] = useState<'submitting' | 'submitted' | 'queued'>(
+    'submitted',
+  );
+
+  useEffect(() => {
+    const handleOnline = () => {
+      void flushReviewOutbox()
+        .then((count) => {
+          if (count > 0) toast('Queued anonymous survey reviews were submitted.', 'success');
+        })
+        .catch((cause: unknown) => {
+          toast(
+            cause instanceof Error ? cause.message : 'Queued survey submission failed.',
+            'error',
+          );
+        });
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [toast]);
 
   async function submit() {
     setLoading(true);
@@ -42,9 +65,25 @@ export default function PostVisitSurvey({ appointment, onClose }: Props) {
       const valid = await verifySignature(payload, signature, signer.publicKey);
       if (!valid) throw new Error('Blind signature verification failed.');
 
-      setReceipt(serializeReceipt(buildReceipt(payload, signature, signer.publicKey)));
+      const signedReceipt = serializeReceipt(buildReceipt(payload, signature, signer.publicKey));
+      setReceipt(signedReceipt);
+      setSubmissionStatus('submitting');
+      const status = await submitReviewWithOutbox(
+        signedReceipt,
+        typeof navigator === 'undefined' || navigator.onLine,
+      );
+      setSubmissionStatus(status);
+      toast(
+        status === 'queued'
+          ? 'Survey saved securely and queued for submission.'
+          : 'Survey submitted with verified blind signature.',
+        status === 'queued' ? 'info' : 'success',
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to submit survey');
+      setReceipt(null);
+      const message = err instanceof Error ? err.message : 'Unable to submit survey';
+      setError(message);
+      toast(message, 'error');
     } finally {
       setLoading(false);
     }
@@ -81,7 +120,20 @@ export default function PostVisitSurvey({ appointment, onClose }: Props) {
           </div>
         ) : (
           <div className="mt-4 space-y-3">
-            <div className="flex items-center gap-2 text-emerald-400"><CheckCircle2 className="h-4 w-4" /><span className="text-sm font-medium">Survey submitted with verified blind signature</span></div>
+            <div className={`flex items-center gap-2 ${submissionStatus === 'submitting' ? 'text-text-2' : 'text-emerald-400'}`}>
+              {submissionStatus === 'submitting' ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <CheckCircle2 className="h-4 w-4" />
+              )}
+              <span className="text-sm font-medium">
+                {submissionStatus === 'submitting'
+                  ? 'Review submitted. Confirming with the server…'
+                  : submissionStatus === 'queued'
+                    ? 'Survey confirmed and queued securely for submission'
+                    : 'Survey submitted with verified blind signature'}
+              </span>
+            </div>
             <div className="rounded-lg border border-border bg-surface p-3">
               <p className="text-xs text-text-3">Unblinded Receipt</p>
               <p className="mt-1 break-all font-mono text-[11px] text-text-2">{receipt}</p>
