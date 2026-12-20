@@ -13,9 +13,11 @@ import { sanitizeText } from '@/lib/svgSanitizer';
 import {
   createMemoryKeyProvider,
   createRecordVersionStore,
+  getDefaultPinnedRecordCache,
   indexedDbKeyProvider,
   verifyVersionChain,
   type AmendableRecordField,
+  type PinnedRecordCache,
   type RecordVersionEntry,
   type RecordVersionStore,
 } from '@/lib/encryptedLocalStore';
@@ -31,6 +33,7 @@ import {
   AlignJustify,
   Link2,
   FileDown,
+  Pin,
 } from 'lucide-react';
 
 interface Props {
@@ -42,6 +45,8 @@ interface Props {
   pdfCache?: RecordPdfBinaryCache;
   /** PDF.js engine override (tests). */
   pdfEngine?: PdfEngine;
+  /** Optional protected pinned record cache override (primarily for tests). */
+  pinnedCache?: PinnedRecordCache<MedicalRecord>;
 }
 
 interface DiffSegment {
@@ -97,9 +102,14 @@ export default function RecordDetailDrawer({
   versionStore,
   pdfCache = indexedDbRecordPdfCache,
   pdfEngine,
+  pinnedCache,
 }: Props) {
   const { publicKey } = useWalletStore();
   const store = useMemo(() => versionStore ?? getDefaultVersionStore(), [versionStore]);
+  const offlinePinCache = useMemo(
+    () => pinnedCache ?? getDefaultPinnedRecordCache(),
+    [pinnedCache],
+  );
   const owner = publicKey || record.patientAddress || 'local-patient';
 
   const [activeTab, setActiveTab] = useState<'record' | 'amendments'>('record');
@@ -119,6 +129,54 @@ export default function RecordDetailDrawer({
   const [showPdf, setShowPdf] = useState(false);
   const [pdfBusy, setPdfBusy] = useState(false);
   const [pdfError, setPdfError] = useState<string | null>(null);
+
+  // Selective offline record pinning (#355): protected cache partition excluded from LRU eviction.
+  const [isPinnedOffline, setIsPinnedOffline] = useState(false);
+  const [pinBusy, setPinBusy] = useState(false);
+  const [pinError, setPinError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    offlinePinCache
+      .isPinned(owner, record.id)
+      .then((pinned) => {
+        if (!cancelled) setIsPinnedOffline(pinned);
+      })
+      .catch(() => {
+        if (!cancelled) setIsPinnedOffline(false);
+      });
+
+    const unsubscribe = offlinePinCache.subscribe((event) => {
+      if (event.owner === owner && event.recordId === record.id) {
+        setIsPinnedOffline(event.pinned);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [offlinePinCache, owner, record.id]);
+
+  async function handleToggleOfflinePin() {
+    setPinBusy(true);
+    setPinError(null);
+    try {
+      if (isPinnedOffline) {
+        await offlinePinCache.unpin(owner, record.id);
+        setIsPinnedOffline(false);
+      } else {
+        await offlinePinCache.pin(owner, record.id, record);
+        setIsPinnedOffline(true);
+      }
+    } catch (err) {
+      setPinError(
+        err instanceof Error ? err.message : 'Unable to update offline availability setting.',
+      );
+    } finally {
+      setPinBusy(false);
+    }
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -341,6 +399,55 @@ export default function RecordDetailDrawer({
                 )}
                 <RecordIpfsStatus recordId={record.id} />
               </dl>
+
+              <section
+                className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5"
+                aria-label="Offline availability"
+              >
+                <div className="flex items-start gap-2">
+                  <Pin
+                    className={`mt-0.5 h-4 w-4 shrink-0 ${
+                      isPinnedOffline ? 'text-green' : 'text-slate-400'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <div>
+                    <p
+                      id={`offline-pin-label-${record.id}`}
+                      className="text-xs font-semibold text-slate-800"
+                    >
+                      Keep available offline
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      {isPinnedOffline
+                        ? 'Pinned in protected storage and excluded from automatic cache eviction.'
+                        : 'Save this record locally so it stays accessible without mobile connectivity.'}
+                    </p>
+                    {pinError && (
+                      <p role="alert" className="mt-1 text-[11px] text-red-700">
+                        {pinError}
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={isPinnedOffline}
+                  aria-labelledby={`offline-pin-label-${record.id}`}
+                  disabled={pinBusy}
+                  onClick={() => void handleToggleOfflinePin()}
+                  className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-green disabled:opacity-50 ${
+                    isPinnedOffline ? 'bg-green' : 'bg-slate-300'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                      isPinnedOffline ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </section>
 
               <section className="mt-4" aria-labelledby="offline-pdf-heading">
                 <div className="mb-2 flex items-center justify-between gap-2">

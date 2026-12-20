@@ -1,6 +1,18 @@
 import axios, { type AxiosError } from 'axios';
 import axiosRetry from 'axios-retry';
-import { globalRateLimiter, globalCircuitBreaker, type TransactionSigner } from '@/lib/stellar';
+import {
+  BackgroundHealthPoller,
+  HEALTH_POLL_BASE_MS,
+  HEALTH_POLL_JITTER_RATIO,
+  HEALTH_POLL_MAX_MS,
+  calculateJitteredBackoffDelay,
+  globalRateLimiter,
+  globalCircuitBreaker,
+  type BackgroundHealthPollerConfig,
+  type HealthPollerSnapshot,
+  type HealthServiceState,
+  type TransactionSigner,
+} from '@/lib/stellar';
 import type { MedicalRecord, ShareToken, Doctor, TimeSlot, Appointment, NewRecordPayload, EncryptedRecord, StaffMember, PatientAdmission, HospitalMetrics, ComplianceReport, BulkRecordImportRow, BulkImportResponse, EncounterNote, AvailabilityBufferConfig, Sep38Asset, Sep38InfoAsset, Sep38IndicativePrice, Sep38QuoteRequest, Sep38FirmQuote, AppointmentAttendance, SignedDisputeAttestation, SubsidyTier, EligibilityCommitments, RecordIpfsStorage, RecordKeyMaterial, RoleVerificationApplication, RoleVerificationDecisionPayload, RoleVerificationDecisionResult, NotificationDispatch, DoctorScheduleSettings, BulkSlotPublishResult, SlotConflict } from '@/types';
 import type { EnvelopeHeader, EnvelopeRecipient } from '@/lib/crypto';
 import { globalNullifierTracker } from '@/lib/zkEligibility';
@@ -1208,3 +1220,72 @@ export async function executeRightToBeForgotten(
     complete: failures.length === 0,
   };
 }
+
+/* ── Background /health polling with jittered exponential backoff (#352) ── */
+
+export {
+  BackgroundHealthPoller,
+  HEALTH_POLL_BASE_MS,
+  HEALTH_POLL_JITTER_RATIO,
+  HEALTH_POLL_MAX_MS,
+  calculateJitteredBackoffDelay,
+  type BackgroundHealthPollerConfig,
+  type HealthPollerSnapshot,
+  type HealthServiceState,
+};
+
+export interface HealthProbeResult {
+  ok: boolean;
+  latencyMs: number;
+  status?: number;
+}
+
+/**
+ * Probes the backend `/health` endpoint directly (bypassing the circuit breaker's
+ * OPEN short-circuit) so recovery is detected immediately.
+ * On HTTP 2xx, restores `globalCircuitBreaker` back to CLOSED (`active` state).
+ */
+export async function probeApiHealth(timeoutMs = 5_000): Promise<HealthProbeResult> {
+  const baseUrl = (process.env.NEXT_PUBLIC_API_URL ?? '').replace(/\/+$/, '');
+  const healthUrl = `${baseUrl}/health`;
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+  const response = await axios.get(healthUrl, {
+    timeout: timeoutMs,
+    headers: { Accept: 'application/json' },
+    validateStatus: () => true,
+  });
+
+  const endedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const latencyMs = Math.max(0, endedAt - startedAt);
+  const ok = response.status >= 200 && response.status < 300;
+
+  if (ok) {
+    // Immediate active state restoration upon valid /health response.
+    globalCircuitBreaker.recordSuccess();
+  }
+
+  return { ok, latencyMs, status: response.status };
+}
+
+/**
+ * Creates a periodic background `/health` poller using 5s→60s exponential backoff
+ * with ±20% randomized jitter. Immediately restores `'active'` state when `/health`
+ * returns HTTP 2xx.
+ */
+export function createApiHealthPoller(
+  overrides: Partial<BackgroundHealthPollerConfig> = {},
+): BackgroundHealthPoller {
+  return new BackgroundHealthPoller({
+    baseMs: HEALTH_POLL_BASE_MS,
+    maxMs: HEALTH_POLL_MAX_MS,
+    jitterRatio: HEALTH_POLL_JITTER_RATIO,
+    probe: async () => {
+      const res = await probeApiHealth();
+      return res.ok;
+    },
+    ...overrides,
+  });
+}
+
+export const apiHealthPoller = createApiHealthPoller();

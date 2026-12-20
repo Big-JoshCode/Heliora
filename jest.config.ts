@@ -20,6 +20,8 @@ const config: Config = {
     '^@/lib/cryptoWorkerApi$': '<rootDir>/src/__mocks__/cryptoWorkerApi.ts',
     // zkWorkerFactory uses `import.meta.url`, which CommonJS Jest cannot parse.
     '^(\\./|@/lib/)zkWorkerFactory$': '<rootDir>/src/__mocks__/zkWorkerFactory.ts',
+    // dicomThumbnailWorkerFactory uses `import.meta.url` as well.
+    '^(\\./|@/lib/)dicomThumbnailWorkerFactory$': '<rootDir>/src/__mocks__/dicomThumbnailWorkerFactory.ts',
     // pdfJsEngine resolves the PDF.js worker with `import.meta.url` as well.
     '^(\\./|@/lib/)pdfJsEngine$': '<rootDir>/src/__mocks__/pdfJsEngine.ts',
     '^@/(.*)$': '<rootDir>/src/$1',

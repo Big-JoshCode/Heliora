@@ -38,10 +38,71 @@ export interface EventListener {
   isActive: boolean;
 }
 
+export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
+
 export interface WebSocketConfig {
   url: string;
   reconnectAttempts: number;
   reconnectDelay: number;
+  /** Optional auth token (or lazy getter) sent via first-message auth over WSS. */
+  authToken?: string | (() => string | null | undefined);
+  /** Allow insecure `ws://` only for loopback hosts (`localhost`/`127.0.0.1`/`[::1]`). Default: `true`. */
+  allowInsecureLocal?: boolean;
+  /** Ping/pong heartbeat interval in ms. Default: `30_000` (30s). */
+  heartbeatIntervalMs?: number;
+  /** Max time to wait for a pong before treating the socket as dead and reconnecting. Default: `10_000`. */
+  heartbeatTimeoutMs?: number;
+  /** Upper bound for outgoing messages queued while disconnected. Default: `100`. */
+  maxQueueSize?: number;
+  /** Upper bound for exponential reconnection delay in ms. Default: `60_000`. */
+  maxReconnectDelayMs?: number;
+  /** Optional WebSocket constructor override (used for unit tests). */
+  webSocketFactory?: (url: string) => WebSocket;
+  /** Optional callback fired when a heartbeat pong times out. */
+  onHeartbeatTimeout?: () => void;
+}
+
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
+const DEFAULT_HEARTBEAT_TIMEOUT_MS = 10_000;
+const DEFAULT_MAX_QUEUE_SIZE = 100;
+const DEFAULT_MAX_RECONNECT_DELAY_MS = 60_000;
+const HEARTBEAT_TIMEOUT_CLOSE_CODE = 4000;
+const WS_OPEN_READY_STATE = 1;
+
+/**
+ * Normalizes and validates a WebSocket event-stream URL:
+ * - Accepts `wss://` unconditionally.
+ * - Upgrades remote `ws://` URLs to `wss://` so tokens and events travel over TLS.
+ * - Permits `ws://` only on loopback hosts when `allowInsecureLocal` is true.
+ *
+ * Time: O(1). Space: O(1).
+ */
+export function enforceWssUrl(rawUrl: string, allowInsecureLocal = true): string {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid WebSocket URL: "${rawUrl}"`);
+  }
+
+  if (parsed.protocol === 'wss:') {
+    return parsed.toString();
+  }
+
+  if (parsed.protocol === 'ws:') {
+    const isLoopback =
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === '[::1]';
+    if (isLoopback && allowInsecureLocal) {
+      return parsed.toString();
+    }
+    parsed.protocol = 'wss:';
+    return parsed.toString();
+  }
+
+  throw new Error(`Unsupported WebSocket protocol "${parsed.protocol}"; expected wss://`);
 }
 
 export interface SorobanPollerConfig {
@@ -350,18 +411,216 @@ export class SorobanRpcEventPoller {
 }
 
 
-class ContractEventManager {
+export class ContractEventManager {
   private listeners: Map<string, EventListener> = new Map();
+  private statusListeners: Set<(status: ConnectionStatus) => void> = new Set();
   private ws: WebSocket | null = null;
   private config: WebSocketConfig;
   private reconnectAttempts = 0;
-  private maxReconnectAttempts = 5;
+  private maxReconnectAttempts: number;
+  private connectionStatus: ConnectionStatus = 'disconnected';
+  private manualClose = false;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private pongTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private awaitingPong = false;
+  private lastPongAt: number | null = null;
+  /** Bounded FIFO queue storing serialized outgoing frames while disconnected. */
+  private outgoingQueue: string[] = [];
   public rpcPoller: SorobanRpcEventPoller;
 
   constructor(config: WebSocketConfig, pollerConfig?: SorobanPollerConfig) {
     this.config = config;
+    this.maxReconnectAttempts = config.reconnectAttempts;
     this.rpcPoller = new SorobanRpcEventPoller(pollerConfig);
     this.rpcPoller.subscribe((event) => this.dispatchEvent(event));
+  }
+
+  /** Subscribes to WebSocket connection lifecycle transitions. */
+  public subscribeStatus(listener: (status: ConnectionStatus) => void): () => void {
+    this.statusListeners.add(listener);
+    listener(this.connectionStatus);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
+
+  public getConnectionStatus(): ConnectionStatus {
+    return this.connectionStatus;
+  }
+
+  public getQueuedMessageCount(): number {
+    return this.outgoingQueue.length;
+  }
+
+  public getLastPongAt(): number | null {
+    return this.lastPongAt;
+  }
+
+  /** Updates the auth token dynamically (e.g. after SEP-10 re-authentication). */
+  public setAuthToken(token: string | (() => string | null | undefined) | undefined): void {
+    if (token === undefined) {
+      const next = { ...this.config };
+      delete next.authToken;
+      this.config = next;
+      return;
+    }
+    this.config = { ...this.config, authToken: token };
+  }
+
+  /** Updates the target WebSocket URL (applied on next connect/reconnect). */
+  public setUrl(url: string): void {
+    this.config = { ...this.config, url };
+  }
+
+  private setStatus(status: ConnectionStatus): void {
+    if (this.connectionStatus === status) return;
+    this.connectionStatus = status;
+    this.statusListeners.forEach((listener) => {
+      try {
+        listener(status);
+      } catch {
+        // Isolate subscriber exceptions from socket lifecycle transitions.
+      }
+    });
+  }
+
+  private resolveAuthToken(): string | null {
+    const raw =
+      typeof this.config.authToken === 'function'
+        ? this.config.authToken()
+        : this.config.authToken;
+    return raw && raw.trim().length > 0 ? raw.trim() : null;
+  }
+
+  private get maxQueueSize(): number {
+    return Math.max(0, this.config.maxQueueSize ?? DEFAULT_MAX_QUEUE_SIZE);
+  }
+
+  private get heartbeatIntervalMs(): number {
+    return this.config.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+  }
+
+  private get heartbeatTimeoutMs(): number {
+    return this.config.heartbeatTimeoutMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS;
+  }
+
+  private enqueue(serialized: string): void {
+    const cap = this.maxQueueSize;
+    if (cap === 0) return;
+    if (this.outgoingQueue.length >= cap) {
+      this.outgoingQueue.shift();
+    }
+    this.outgoingQueue.push(serialized);
+  }
+
+  /**
+   * Sends a message immediately when the WSS socket is open; otherwise queues it
+   * in a bounded FIFO buffer to be flushed automatically upon reconnection.
+   *
+   * Time: O(1) when open or below queue cap. Space: O(maxQueueSize) bounded.
+   * @returns `true` if sent immediately, `false` if queued for later flush.
+   */
+  public send(payload: Record<string, unknown> | string): boolean {
+    const serialized = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    if (this.ws && this.ws.readyState === WS_OPEN_READY_STATE) {
+      this.ws.send(serialized);
+      return true;
+    }
+    this.enqueue(serialized);
+    return false;
+  }
+
+  /** Flushes queued outgoing frames in strict FIFO order after connection/auth. */
+  private flushQueue(): number {
+    if (!this.ws || this.ws.readyState !== WS_OPEN_READY_STATE) return 0;
+    const queued = this.outgoingQueue;
+    if (queued.length === 0) return 0;
+    this.outgoingQueue = [];
+
+    let sent = 0;
+    for (let i = 0; i < queued.length; i++) {
+      const frame = queued[i]!;
+      if (!this.ws || this.ws.readyState !== WS_OPEN_READY_STATE) {
+        // Socket dropped mid-flush; preserve unsent tail in original FIFO order.
+        this.outgoingQueue = [...queued.slice(i), ...this.outgoingQueue];
+        break;
+      }
+      this.ws.send(frame);
+      sent++;
+    }
+    return sent;
+  }
+
+  private clearHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.pongTimeoutTimer !== null) {
+      clearTimeout(this.pongTimeoutTimer);
+      this.pongTimeoutTimer = null;
+    }
+    this.awaitingPong = false;
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  /** Starts the 30s application-level ping/pong heartbeat monitor. */
+  private startHeartbeat(): void {
+    this.clearHeartbeat();
+    const intervalMs = this.heartbeatIntervalMs;
+    if (intervalMs <= 0) return;
+
+    this.heartbeatTimer = setInterval(() => {
+      if (!this.ws || this.ws.readyState !== WS_OPEN_READY_STATE) {
+        this.clearHeartbeat();
+        return;
+      }
+      if (this.awaitingPong) {
+        return;
+      }
+
+      this.awaitingPong = true;
+      try {
+        this.ws.send(JSON.stringify({ type: 'ping', timestamp: Date.now() }));
+      } catch {
+        this.handleHeartbeatTimeout();
+        return;
+      }
+
+      this.pongTimeoutTimer = setTimeout(() => {
+        if (this.awaitingPong) {
+          this.handleHeartbeatTimeout();
+        }
+      }, this.heartbeatTimeoutMs);
+    }, intervalMs);
+  }
+
+  private handleHeartbeatTimeout(): void {
+    console.warn('WebSocket heartbeat timeout; closing stale connection and reconnecting.');
+    this.clearHeartbeat();
+    this.config.onHeartbeatTimeout?.();
+
+    const staleSocket = this.ws;
+    this.ws = null;
+    if (staleSocket) {
+      try {
+        staleSocket.close(HEARTBEAT_TIMEOUT_CLOSE_CODE, 'Heartbeat timeout');
+      } catch {
+        // Ignore close errors on already-broken sockets.
+      }
+    }
+
+    if (!this.manualClose) {
+      this.setStatus('reconnecting');
+      this.attemptReconnect();
+    }
   }
 
   /**
@@ -432,54 +691,139 @@ class ContractEventManager {
   }
 
   /**
-   * Connects to the WebSocket event stream.
+   * Connects to the WSS event stream, performs first-message authentication
+   * (avoiding auth tokens in URL query strings per OWASP WebSocket guidance),
+   * flushes queued outgoing messages, and starts the 30s ping/pong heartbeat.
    */
   async connect(): Promise<void> {
+    this.manualClose = false;
+    this.clearReconnectTimer();
+
+    const targetUrl = enforceWssUrl(this.config.url, this.config.allowInsecureLocal ?? true);
+    const factory = this.config.webSocketFactory ?? ((url: string) => new WebSocket(url));
+
+    if (this.reconnectAttempts === 0) {
+      this.setStatus('connecting');
+    } else {
+      this.setStatus('reconnecting');
+    }
+
     return new Promise((resolve, reject) => {
+      let settled = false;
       try {
-        this.ws = new WebSocket(this.config.url);
-        
-        this.ws.onopen = () => {
-          console.log('Connected to contract event stream');
+        const socket = factory(targetUrl);
+        this.ws = socket;
+
+        socket.onopen = () => {
+          if (this.ws !== socket) return;
           this.reconnectAttempts = 0;
-          resolve();
+          this.lastPongAt = Date.now();
+          this.setStatus('connected');
+
+          // First-message auth keeps bearer tokens out of proxy/URL logs (OWASP).
+          const token = this.resolveAuthToken();
+          if (token) {
+            socket.send(
+              JSON.stringify({
+                type: 'auth',
+                token,
+                timestamp: Date.now(),
+              }),
+            );
+          }
+
+          this.flushQueue();
+          this.startHeartbeat();
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
         };
-        
-        this.ws.onmessage = (event) => {
-          this.handleMessage(event.data);
+
+        socket.onmessage = (event) => {
+          if (this.ws !== socket) return;
+          this.handleMessage(typeof event.data === 'string' ? event.data : String(event.data));
         };
-        
-        this.ws.onerror = (error) => {
+
+        socket.onerror = (error) => {
+          if (this.ws !== socket) return;
           console.error('WebSocket error:', error);
-          reject(new Error('WebSocket connection failed'));
+          if (!settled) {
+            settled = true;
+            reject(new Error('WebSocket connection failed'));
+          }
         };
-        
-        this.ws.onclose = () => {
-          console.log('Disconnected from event stream');
+
+        socket.onclose = () => {
+          if (this.ws !== socket) return;
+          this.clearHeartbeat();
+          this.ws = null;
+          if (this.manualClose) {
+            this.setStatus('disconnected');
+            return;
+          }
+          this.setStatus('reconnecting');
           this.attemptReconnect();
         };
       } catch (error) {
-        reject(error);
+        this.clearHeartbeat();
+        this.ws = null;
+        this.setStatus('disconnected');
+        if (!settled) {
+          settled = true;
+          reject(error);
+        }
       }
     });
   }
 
   /**
-   * Disconnects from the WebSocket event stream.
+   * Gracefully disconnects from the WebSocket event stream and halts timers/reconnects.
    */
   disconnect(): void {
+    this.manualClose = true;
+    this.clearHeartbeat();
+    this.clearReconnectTimer();
+    this.reconnectAttempts = 0;
+
     if (this.ws) {
-      this.ws.close();
+      const socket = this.ws;
       this.ws = null;
+      try {
+        socket.close(1000, 'Client disconnect');
+      } catch {
+        // Ignore errors when closing an already-closed socket.
+      }
     }
+    this.setStatus('disconnected');
   }
 
   /**
-   * Handles incoming WebSocket messages.
+   * Handles incoming WebSocket frames, intercepting heartbeat control messages
+   * before dispatching domain ContractEvents.
    */
   private handleMessage(message: string): void {
     try {
-      const event = JSON.parse(message) as ContractEvent;
+      const parsed = JSON.parse(message) as Record<string, unknown>;
+
+      if (parsed.type === 'pong') {
+        this.awaitingPong = false;
+        this.lastPongAt = Date.now();
+        if (this.pongTimeoutTimer !== null) {
+          clearTimeout(this.pongTimeoutTimer);
+          this.pongTimeoutTimer = null;
+        }
+        return;
+      }
+
+      if (parsed.type === 'ping') {
+        if (this.ws && this.ws.readyState === WS_OPEN_READY_STATE) {
+          this.ws.send(JSON.stringify({ type: 'pong', timestamp: Date.now() }));
+        }
+        return;
+      }
+
+      const event = parsed as unknown as ContractEvent;
       event.processedAt = Date.now();
       this.dispatchEvent(event);
     } catch (err) {
@@ -488,22 +832,32 @@ class ContractEventManager {
   }
 
   /**
-   * Attempts to reconnect after disconnection.
+   * Attempts to reconnect after disconnection using capped exponential backoff.
    */
   private attemptReconnect(): void {
+    if (this.manualClose) return;
+    if (this.reconnectTimer !== null) return;
     if (this.reconnectAttempts >= this.maxReconnectAttempts) {
       console.error('Max reconnection attempts reached');
+      this.setStatus('disconnected');
       return;
     }
-    
+
     this.reconnectAttempts++;
-    const delay = this.config.reconnectDelay * Math.pow(2, this.reconnectAttempts - 1);
-    
-    console.log(`Attempting reconnection in ${delay}ms (attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts})`);
-    
-    setTimeout(() => {
-      this.connect().catch(err => {
+    const maxDelay = this.config.maxReconnectDelayMs ?? DEFAULT_MAX_RECONNECT_DELAY_MS;
+    const delay = Math.min(
+      maxDelay,
+      this.config.reconnectDelay * Math.pow(2, this.reconnectAttempts - 1),
+    );
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.manualClose) return;
+      this.connect().catch((err) => {
         console.error('Reconnection failed:', err);
+        if (!this.manualClose) {
+          this.attemptReconnect();
+        }
       });
     }, delay);
   }
@@ -545,6 +899,9 @@ export const eventManager = new ContractEventManager({
   url: process.env.NEXT_PUBLIC_EVENT_STREAM_URL || 'ws://localhost:8000/events',
   reconnectAttempts: 5,
   reconnectDelay: 1000,
+  heartbeatIntervalMs: DEFAULT_HEARTBEAT_INTERVAL_MS,
+  heartbeatTimeoutMs: DEFAULT_HEARTBEAT_TIMEOUT_MS,
+  maxQueueSize: DEFAULT_MAX_QUEUE_SIZE,
 });
 
 /**

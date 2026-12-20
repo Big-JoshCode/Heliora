@@ -427,15 +427,47 @@ export function resetAllEndpointHealth() {
 }
 
 export async function checkEndpointHealth(url: string): Promise<number> {
+  const baseUrl = url.replace(/\/+$/, '');
   const startTime = performance.now();
   try {
-    const response = await fetch(`${url}/health`, {
+    let response = await fetch(`${baseUrl}/health`, {
       method: 'GET',
       signal: AbortSignal.timeout(5000),
     });
+
+    // Public Stellar Horizon servers do not expose `/health` (returns 404);
+    // fall back to Horizon's documented root status endpoint (`GET /`).
+    if (response.status === 404) {
+      response = await fetch(`${baseUrl}/`, {
+        method: 'GET',
+        signal: AbortSignal.timeout(5000),
+      });
+    }
+
     const latency = performance.now() - startTime;
 
     if (response.ok) {
+      // Reject responses whose JSON body explicitly reports an unhealthy status.
+      if (typeof response.json === 'function') {
+        try {
+          const payload = (await response.json()) as { status?: unknown } | null;
+          if (payload && typeof payload === 'object' && typeof payload.status === 'string') {
+            const normalized = payload.status.toLowerCase();
+            if (normalized === 'unhealthy' || normalized === 'error' || normalized === 'down') {
+              throw new Error(`Endpoint reported unhealthy status: ${payload.status}`);
+            }
+          }
+        } catch (parseErr) {
+          if (
+            parseErr instanceof Error &&
+            parseErr.message.startsWith('Endpoint reported unhealthy status:')
+          ) {
+            throw parseErr;
+          }
+          // Non-JSON or empty 200 response from proxies/mocks is treated as healthy.
+        }
+      }
+
       const health = endpointHealth.get(url);
       if (health) {
         health.lastLatency = latency;
@@ -465,6 +497,229 @@ export async function checkEndpointHealth(url: string): Promise<number> {
       });
     }
     throw err;
+  }
+}
+
+/* ─── Periodic Background Health Check Polling with Jittered Backoff (#352) ─── */
+
+export const HEALTH_POLL_BASE_MS = 5_000;
+export const HEALTH_POLL_MAX_MS = 60_000;
+export const HEALTH_POLL_JITTER_RATIO = 0.2;
+
+export type HealthServiceState = 'active' | 'offline';
+
+export interface JitteredBackoffOptions {
+  /** Base delay in ms on the first backoff step. Default: `5_000` (5s). */
+  baseMs?: number;
+  /** Maximum delay ceiling in ms. Default: `60_000` (60s). */
+  maxMs?: number;
+  /** Fractional randomized jitter around exponential delay (0.2 = ±20%). Default: `0.2`. */
+  jitterRatio?: number;
+  /** PRNG returning `[0, 1)` (injectable for deterministic unit testing). */
+  randomFn?: () => number;
+}
+
+/**
+ * Computes exponential backoff (`5s` → `60s`) with ±20% randomized jitter to
+ * prevent synchronized thundering-herd polling after outages.
+ *
+ * `capped = min(maxMs, baseMs * 2^attempt)`
+ * `jitterFactor = 1 + (random * 2 - 1) * jitterRatio`   ∈ [0.8, 1.2]
+ * `delay = min(maxMs, max(0, round(capped * jitterFactor)))`
+ *
+ * Bounds (with defaults):
+ * - attempt 0: [4_000, 6_000] ms
+ * - attempt 1: [8_000, 12_000] ms
+ * - attempt 2: [16_000, 24_000] ms
+ * - attempt 3: [32_000, 48_000] ms
+ * - attempt ≥4: [48_000, 60_000] ms
+ *
+ * Time: O(1). Space: O(1).
+ */
+export function calculateJitteredBackoffDelay(
+  attempt: number,
+  options: JitteredBackoffOptions = {},
+): number {
+  const baseMs = Math.max(0, options.baseMs ?? HEALTH_POLL_BASE_MS);
+  const maxMs = Math.max(baseMs, options.maxMs ?? HEALTH_POLL_MAX_MS);
+  const jitterRatio = Math.max(0, Math.min(1, options.jitterRatio ?? HEALTH_POLL_JITTER_RATIO));
+  const randomFn = options.randomFn ?? Math.random;
+
+  const safeAttempt = Math.max(0, Math.floor(attempt));
+  const exponential = Math.min(maxMs, baseMs * Math.pow(2, safeAttempt));
+  const sample = Math.max(0, Math.min(1, randomFn()));
+  const jitterFactor = 1 + (sample * 2 - 1) * jitterRatio;
+
+  return Math.min(maxMs, Math.max(0, Math.round(exponential * jitterFactor)));
+}
+
+export interface HealthPollerSnapshot {
+  state: HealthServiceState;
+  consecutiveFailures: number;
+  lastCheckedAt: number | null;
+  lastSuccessAt: number | null;
+  nextDelayMs: number;
+}
+
+export interface BackgroundHealthPollerConfig extends JitteredBackoffOptions {
+  /** Probe returning `true` (or resolving) when healthy; `false` or throwing when unhealthy. */
+  probe: () => Promise<boolean | void>;
+  /** Interval used while the service is healthy (default: `baseMs` = 5_000ms). */
+  activeIntervalMs?: number;
+  /** Callback fired on every state transition (e.g. `offline` → `active`). */
+  onStateChange?: (state: HealthServiceState, snapshot: HealthPollerSnapshot) => void;
+}
+
+/**
+ * Periodic background health poller with exponential backoff (5s→60s) + ±20% jitter.
+ * Immediately restores `'active'` state and resets backoff the moment a probe succeeds.
+ *
+ * Time: O(1) per poll cycle. Space: O(1) constant state.
+ */
+export class BackgroundHealthPoller {
+  private readonly probe: () => Promise<boolean | void>;
+  private readonly baseMs: number;
+  private readonly maxMs: number;
+  private readonly jitterRatio: number;
+  private readonly randomFn: () => number;
+  private readonly activeIntervalMs: number;
+  private readonly listeners = new Set<
+    (state: HealthServiceState, snapshot: HealthPollerSnapshot) => void
+  >();
+
+  private state: HealthServiceState = 'active';
+  private consecutiveFailures = 0;
+  private lastCheckedAt: number | null = null;
+  private lastSuccessAt: number | null = null;
+  private nextDelayMs: number;
+  private running = false;
+  private inFlight = false;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(config: BackgroundHealthPollerConfig) {
+    this.probe = config.probe;
+    this.baseMs = config.baseMs ?? HEALTH_POLL_BASE_MS;
+    this.maxMs = config.maxMs ?? HEALTH_POLL_MAX_MS;
+    this.jitterRatio = config.jitterRatio ?? HEALTH_POLL_JITTER_RATIO;
+    this.randomFn = config.randomFn ?? Math.random;
+    this.activeIntervalMs = config.activeIntervalMs ?? this.baseMs;
+    this.nextDelayMs = this.activeIntervalMs;
+    if (config.onStateChange) {
+      this.listeners.add(config.onStateChange);
+    }
+  }
+
+  public getState(): HealthServiceState {
+    return this.state;
+  }
+
+  public getSnapshot(): HealthPollerSnapshot {
+    return {
+      state: this.state,
+      consecutiveFailures: this.consecutiveFailures,
+      lastCheckedAt: this.lastCheckedAt,
+      lastSuccessAt: this.lastSuccessAt,
+      nextDelayMs: this.nextDelayMs,
+    };
+  }
+
+  public subscribe(
+    listener: (state: HealthServiceState, snapshot: HealthPollerSnapshot) => void,
+  ): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emitState(nextState: HealthServiceState): void {
+    const changed = this.state !== nextState;
+    this.state = nextState;
+    if (!changed) return;
+    const snapshot = this.getSnapshot();
+    for (const listener of this.listeners) {
+      try {
+        listener(nextState, snapshot);
+      } catch {
+        // Isolate subscriber errors from polling loop.
+      }
+    }
+  }
+
+  private clearTimer(): void {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+
+  private scheduleNext(delayMs: number): void {
+    this.clearTimer();
+    this.nextDelayMs = delayMs;
+    if (!this.running) return;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      void this.runOnce();
+    }, delayMs);
+  }
+
+  /** Starts periodic background polling (idempotent). */
+  public start(immediate = true): void {
+    if (this.running) return;
+    this.running = true;
+    if (immediate) {
+      void this.runOnce();
+    } else {
+      this.scheduleNext(this.activeIntervalMs);
+    }
+  }
+
+  /** Stops polling and cancels any pending backoff timer. */
+  public stop(): void {
+    this.running = false;
+    this.clearTimer();
+  }
+
+  /** Cancels any pending backoff timer and runs a health probe immediately. */
+  public async triggerNow(): Promise<HealthServiceState> {
+    this.clearTimer();
+    return this.runOnce();
+  }
+
+  /** Executes a single probe cycle, updating state and scheduling the next tick. */
+  public async runOnce(): Promise<HealthServiceState> {
+    if (this.inFlight) return this.state;
+    this.inFlight = true;
+    this.lastCheckedAt = Date.now();
+
+    try {
+      const result = await this.probe();
+      if (result === false) {
+        throw new Error('Health probe returned unhealthy');
+      }
+
+      // Immediate active state restoration upon valid response.
+      this.consecutiveFailures = 0;
+      this.lastSuccessAt = Date.now();
+      this.nextDelayMs = this.activeIntervalMs;
+      this.emitState('active');
+      this.scheduleNext(this.activeIntervalMs);
+    } catch {
+      this.consecutiveFailures++;
+      const delayMs = calculateJitteredBackoffDelay(this.consecutiveFailures - 1, {
+        baseMs: this.baseMs,
+        maxMs: this.maxMs,
+        jitterRatio: this.jitterRatio,
+        randomFn: this.randomFn,
+      });
+      this.nextDelayMs = delayMs;
+      this.emitState('offline');
+      this.scheduleNext(delayMs);
+    } finally {
+      this.inFlight = false;
+    }
+
+    return this.state;
   }
 }
 

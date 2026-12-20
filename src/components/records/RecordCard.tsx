@@ -1,25 +1,55 @@
 'use client';
 
-import { memo, useMemo, useState } from 'react';
-import { AlertOctagon, AlertTriangle } from 'lucide-react';
+import { memo, useEffect, useMemo, useState } from 'react';
+import { AlertOctagon, AlertTriangle, Image as ImageIcon, Pin } from 'lucide-react';
 import type { MedicalRecord } from '@/types';
 import { shareRecord } from '@/services/api.service';
 import RecordDetailDrawer from './RecordDetailDrawer';
 import { useToast } from '@/hooks/useToast';
 import { useContactResolver } from '@/hooks/useAddressBook';
+import { useWalletStore } from '@/store/useWalletStore';
 import { resolveInputAddress, federationErrorMessage } from '@/lib/federationInput';
 import { detectRecordVitalAnomalies } from '@/lib/biomarkerExtractor';
+import {
+  getDefaultPinnedRecordCache,
+  type PinnedRecordCache,
+} from '@/lib/encryptedLocalStore';
+import {
+  DICOM_THUMBNAIL_SIZE,
+  generateDicomThumbnail,
+  indexedDbDicomThumbnailCache,
+  type DicomThumbnailCache,
+} from '@/lib/dicomImage';
 import ContactAddressInput from '@/components/contacts/ContactAddressInput';
 import ResolvedAddress from '@/components/contacts/ResolvedAddress';
 
 interface Props {
   record: MedicalRecord;
   patientAgeYears?: number;
+  /** Optional protected pinned record cache override (primarily for tests). */
+  pinnedCache?: PinnedRecordCache<MedicalRecord>;
+  /** Optional DICOM thumbnail cache override (primarily for tests). */
+  thumbnailCache?: DicomThumbnailCache;
+  /** Optional Web Worker override for DICOM thumbnail generation (tests). */
+  thumbnailWorker?: Worker | null;
 }
 
-function RecordCard({ record, patientAgeYears }: Props) {
+function RecordCard({
+  record,
+  patientAgeYears,
+  pinnedCache,
+  thumbnailCache = indexedDbDicomThumbnailCache,
+  thumbnailWorker,
+}: Props) {
   const { toast } = useToast();
   const { contacts } = useContactResolver();
+  const { publicKey } = useWalletStore();
+  const offlinePinCache = useMemo(
+    () => pinnedCache ?? getDefaultPinnedRecordCache(),
+    [pinnedCache],
+  );
+  const owner = publicKey || record.patientAddress || 'local-patient';
+
   const [showDrawer, setShowDrawer] = useState(false);
   const [sharing, setSharing] = useState(false);
   const [showShareForm, setShowShareForm] = useState(false);
@@ -30,6 +60,77 @@ function RecordCard({ record, patientAgeYears }: Props) {
     expiresAt: string;
     providerAddress: string;
   } | null>(null);
+
+  // Selective offline pin status (#355).
+  const [isPinnedOffline, setIsPinnedOffline] = useState(false);
+
+  // Cached 128x128 DICOM preview (#353).
+  const [dicomThumbUrl, setDicomThumbUrl] = useState<string | null>(null);
+  const [dicomThumbStatus, setDicomThumbStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>(
+    'idle',
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    offlinePinCache
+      .isPinned(owner, record.id)
+      .then((pinned) => {
+        if (!cancelled) setIsPinnedOffline(pinned);
+      })
+      .catch(() => {
+        if (!cancelled) setIsPinnedOffline(false);
+      });
+
+    const unsubscribe = offlinePinCache.subscribe((event) => {
+      if (event.owner === owner && event.recordId === record.id) {
+        setIsPinnedOffline(event.pinned);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [offlinePinCache, owner, record.id]);
+
+  useEffect(() => {
+    if (!record.dicomUrl) {
+      setDicomThumbUrl(null);
+      setDicomThumbStatus('idle');
+      return;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    const cacheKey = `dicom-thumb:${record.id}:${record.dicomUrl}`;
+
+    setDicomThumbStatus('loading');
+    void (async () => {
+      try {
+        const dataUrl = await generateDicomThumbnail(record.dicomUrl!, {
+          cacheKey,
+          size: DICOM_THUMBNAIL_SIZE,
+          cache: thumbnailCache,
+          signal: controller.signal,
+          ...(thumbnailWorker !== undefined ? { worker: thumbnailWorker } : {}),
+        });
+        if (!cancelled) {
+          setDicomThumbUrl(dataUrl);
+          setDicomThumbStatus('ready');
+        }
+      } catch {
+        if (!cancelled) {
+          setDicomThumbUrl(null);
+          setDicomThumbStatus('error');
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [record.dicomUrl, record.id, thumbnailCache, thumbnailWorker]);
 
   const vitalSummary = useMemo(
     () =>
@@ -66,7 +167,19 @@ function RecordCard({ record, patientAgeYears }: Props) {
     <>
       <div className="rounded-xl border border-border bg-surface-card p-4 shadow-card transition-shadow">
         <div className="flex items-start justify-between gap-2">
-          <p className="text-xs text-text-3">{new Date(record.date).toLocaleDateString()}</p>
+          <div className="flex items-center gap-1.5">
+            <p className="text-xs text-text-3">{new Date(record.date).toLocaleDateString()}</p>
+            {isPinnedOffline && (
+              <span
+                data-testid="record-pinned-icon"
+                title="Available offline"
+                aria-label="Available offline (pinned)"
+                className="inline-flex items-center text-green"
+              >
+                <Pin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              </span>
+            )}
+          </div>
 
           {vitalSummary.anomalies.length > 0 && (
             <div
@@ -135,6 +248,35 @@ function RecordCard({ record, patientAgeYears }: Props) {
         <p className="mt-1 font-semibold text-text-1">{record.diagnosis}</p>
         <p className="text-sm text-text-2">Dr. {record.doctorName}</p>
 
+        {record.dicomUrl && (
+          <button
+            type="button"
+            onClick={() => setShowDrawer(true)}
+            aria-label={`Open DICOM preview for ${record.diagnosis}`}
+            className="mt-3 flex h-32 w-32 items-center justify-center overflow-hidden rounded-lg border border-border bg-slate-950 focus:outline-none focus:ring-2 focus:ring-green"
+          >
+            {dicomThumbStatus === 'ready' && dicomThumbUrl ? (
+              <img
+                src={dicomThumbUrl}
+                alt={`DICOM thumbnail for ${record.diagnosis}`}
+                width={DICOM_THUMBNAIL_SIZE}
+                height={DICOM_THUMBNAIL_SIZE}
+                className="h-full w-full object-contain"
+              />
+            ) : dicomThumbStatus === 'loading' ? (
+              <div
+                aria-label="Loading DICOM thumbnail"
+                className="h-full w-full animate-pulse bg-slate-800"
+              />
+            ) : (
+              <span className="flex flex-col items-center gap-1 text-[10px] text-slate-400">
+                <ImageIcon className="h-5 w-5" aria-hidden="true" />
+                DICOM
+              </span>
+            )}
+          </button>
+        )}
+
         {shareInfo && (
           <div className="mt-2 rounded-md bg-green-50 p-2 text-xs text-green-700">
             Shared with <ResolvedAddress address={shareInfo.providerAddress} />
@@ -187,7 +329,13 @@ function RecordCard({ record, patientAgeYears }: Props) {
         )}
       </div>
 
-      {showDrawer && <RecordDetailDrawer record={record} onClose={() => setShowDrawer(false)} />}
+      {showDrawer && (
+        <RecordDetailDrawer
+          record={record}
+          onClose={() => setShowDrawer(false)}
+          pinnedCache={offlinePinCache}
+        />
+      )}
     </>
   );
 }

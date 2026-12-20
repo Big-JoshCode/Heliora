@@ -2,7 +2,12 @@
 
 import { useEffect, useRef, useCallback, useState } from 'react';
 import type { QueueStatusStage, StepAwayContact } from '@/types';
-import { eventManager, EventType, type ContractEvent } from '@/lib/contractEventListener';
+import {
+  eventManager,
+  EventType,
+  type ConnectionStatus,
+  type ContractEvent,
+} from '@/lib/contractEventListener';
 import {
   buildAppointmentReminderSchedule,
   onAppEvent,
@@ -49,16 +54,33 @@ function readStoredReminders(address: string): AppointmentReminderScheduleItem[]
 interface UseNotificationsOptions {
   address: string | null;
   onNotification?: (event: NotificationEvent) => void;
+  /** Optional auth token sent via first-message WSS auth on connect. */
+  authToken?: string | null;
+  /** Optional WSS event-stream URL override (defaults to NEXT_PUBLIC_EVENT_STREAM_URL). */
+  wsUrl?: string;
 }
 
-export function useNotifications({ address, onNotification }: UseNotificationsOptions) {
+export function useNotifications({
+  address,
+  onNotification,
+  authToken,
+  wsUrl,
+}: UseNotificationsOptions) {
   const [unreadCount, setUnreadCount] = useState(0);
   const [notifications, setNotifications] = useState<NotificationEvent[]>([]);
   const [appointmentRemindersEnabled, setAppointmentRemindersEnabledState] = useState(false);
   const [pendingReminders, setPendingReminders] = useState<AppointmentReminderScheduleItem[]>([]);
+  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>(() =>
+    eventManager.getConnectionStatus(),
+  );
   const esRef = useRef<EventSource | null>(null);
 
   const clearUnread = useCallback(() => setUnreadCount(0), []);
+
+  const sendRealtimeMessage = useCallback(
+    (payload: Record<string, unknown> | string) => eventManager.send(payload),
+    [],
+  );
 
   const setAppointmentRemindersEnabled = useCallback(
     async (enabled: boolean) => {
@@ -199,9 +221,24 @@ export function useNotifications({ address, onNotification }: UseNotificationsOp
     };
   }, [address]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 2. Subscribe to real-time Soroban on-chain contract events (#193)
+  // 2. Subscribe to real-time Soroban on-chain contract events (#193) and WSS sync (#354)
   useEffect(() => {
     if (!address) return;
+
+    const unsubscribeStatus = eventManager.subscribeStatus(setConnectionStatus);
+
+    const resolvedWsUrl = wsUrl ?? process.env.NEXT_PUBLIC_EVENT_STREAM_URL;
+    if (resolvedWsUrl && typeof WebSocket !== 'undefined') {
+      eventManager.setUrl(resolvedWsUrl);
+      if (authToken !== undefined) {
+        eventManager.setAuthToken(authToken ?? undefined);
+      }
+      if (eventManager.getConnectionStatus() === 'disconnected') {
+        void eventManager.connect().catch(() => {
+          // Automatic reconnection and outgoing queue remain active.
+        });
+      }
+    }
 
     const handleContractEvent = (cEvent: ContractEvent) => {
       let notifType: NotificationEventType;
@@ -243,9 +280,10 @@ export function useNotifications({ address, onNotification }: UseNotificationsOp
     );
 
     return () => {
+      unsubscribeStatus();
       eventManager.unregisterListener(listenerId);
     };
-  }, [address, onNotification]);
+  }, [address, onNotification, authToken, wsUrl]);
 
   return {
     notifications,
@@ -253,6 +291,8 @@ export function useNotifications({ address, onNotification }: UseNotificationsOp
     clearUnread,
     appointmentRemindersEnabled,
     setAppointmentRemindersEnabled,
+    connectionStatus,
+    sendRealtimeMessage,
   };
 }
 
