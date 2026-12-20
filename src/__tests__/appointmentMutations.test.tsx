@@ -182,4 +182,94 @@ describe('useCancelAppointmentMutation', () => {
 
     await act(async () => resolveA2({ ...a2, status: 'cancelled' }));
   });
+
+  it('cancels in-flight queries in onMutate, invokes onCancelled on success, and invalidates on settle', async () => {
+    (cancelAppointmentWithPenalty as jest.Mock).mockResolvedValue({
+      ...a1,
+      status: 'cancelled',
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData(key, [a1, a2]);
+    const cancelQueriesSpy = jest.spyOn(queryClient, 'cancelQueries');
+    const invalidateQueriesSpy = jest.spyOn(queryClient, 'invalidateQueries');
+    const onOptimisticCancel = jest.fn();
+    const onCancelled = jest.fn();
+
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(
+      () =>
+        useCancelAppointmentMutation({
+          queryKey: key,
+          onOptimisticCancel,
+          onCancelled,
+        }),
+      { wrapper },
+    );
+
+    act(() => result.current.mutate(a1));
+
+    await waitFor(() => expect(onCancelled).toHaveBeenCalledWith(a1));
+    expect(cancelQueriesSpy).toHaveBeenCalledWith({ queryKey: key });
+    expect(onOptimisticCancel).toHaveBeenCalledWith(a1);
+    expect(invalidateQueriesSpy).toHaveBeenCalledWith({ queryKey: key });
+  });
+
+  it('re-applies optimistic cancel and succeeds when the retry callback from onRollback is called', async () => {
+    (cancelAppointmentWithPenalty as jest.Mock)
+      .mockRejectedValueOnce({
+        message: 'Temporary failure',
+        status: 503,
+        code: 'ERR_BAD_RESPONSE',
+        data: null,
+      })
+      .mockResolvedValueOnce({ ...a1, status: 'cancelled' });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData(key, [a1]);
+    const onOptimisticCancel = jest.fn();
+    const onRollback = jest.fn();
+    const onCancelled = jest.fn();
+
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(
+      () =>
+        useCancelAppointmentMutation({
+          queryKey: key,
+          onOptimisticCancel,
+          onRollback,
+          onCancelled,
+        }),
+      { wrapper },
+    );
+
+    act(() => result.current.mutate(a1));
+
+    await waitFor(() => expect(onRollback).toHaveBeenCalledTimes(1));
+    expect(queryClient.getQueryData<Appointment[]>(key)?.[0]?.status).toBe('confirmed');
+
+    const retry = onRollback.mock.calls[0][2] as () => void;
+    act(() => retry());
+
+    await waitFor(() => expect(onCancelled).toHaveBeenCalledWith(a1));
+    expect(onOptimisticCancel).toHaveBeenCalledTimes(2);
+    expect(queryClient.getQueryData<Appointment[]>(key)?.[0]?.status).toBe('cancelled');
+  });
+
+  it('restores an appointment from snapshot even if removed from cache mid-flight', () => {
+    const snapshot = [a1, a2];
+    const restored = rollbackAppointmentCancellation(
+      [a2],
+      { previousAppointments: snapshot, previousStatus: 'confirmed', previousIndex: 0 },
+      'a1',
+    );
+    expect(restored?.map((a) => `${a.id}:${a.status}`)).toEqual(['a1:confirmed', 'a2:pending']);
+  });
 });

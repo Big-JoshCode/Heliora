@@ -38,9 +38,14 @@ export interface CancelAppointmentContext {
   previousAppointments: Appointment[] | undefined;
   /** Status the cancelled appointment had before the optimistic write. */
   previousStatus: Appointment['status'] | undefined;
+  /** Original index of the appointment in the snapshot, used if it disappeared from cache. */
+  previousIndex?: number | undefined;
 }
 
-/** Returns a copy of `appointments` with `id` marked as cancelled. */
+/**
+ * Returns a copy of `appointments` with `id` marked as cancelled.
+ * Time Complexity: O(N), Space Complexity: O(N).
+ */
 export function markAppointmentCancelled(
   appointments: Appointment[] | undefined,
   id: string,
@@ -55,6 +60,10 @@ export function markAppointmentCancelled(
  *
  * Only the failed appointment is reverted, so a concurrent optimistic cancel of a
  * different appointment is not clobbered by restoring the whole snapshot.
+ * If the appointment was removed from cache in the meantime, it is re-inserted
+ * from the snapshot at its prior position.
+ *
+ * Time Complexity: O(N), Space Complexity: O(N).
  */
 export function rollbackAppointmentCancellation(
   current: Appointment[] | undefined,
@@ -68,7 +77,24 @@ export function rollbackAppointmentCancellation(
   const status = previous?.status ?? context.previousStatus;
   if (!status) return current;
 
-  return current.map((item) => (item.id === id ? { ...item, status } : item));
+  let found = false;
+  const restored = current.map((item) => {
+    if (item.id === id) {
+      found = true;
+      return { ...item, status };
+    }
+    return item;
+  });
+
+  if (!found && previous) {
+    const insertAt = Math.min(
+      Math.max(0, context.previousIndex ?? restored.length),
+      restored.length,
+    );
+    restored.splice(insertAt, 0, previous);
+  }
+
+  return restored;
 }
 
 /** Turns an {@link ApiError} into an explanation a patient can act on. */
@@ -219,16 +245,22 @@ export function useCancelAppointmentMutation({
       await queryClient.cancelQueries({ queryKey });
 
       const previousAppointments = queryClient.getQueryData<Appointment[]>(queryKey);
+      const previousIndex = previousAppointments?.findIndex((item) => item.id === appointment.id);
       const previousStatus =
-        previousAppointments?.find((item) => item.id === appointment.id)?.status ??
-        appointment.status;
+        previousIndex !== undefined && previousIndex >= 0
+          ? previousAppointments?.[previousIndex]?.status
+          : appointment.status;
 
       queryClient.setQueryData<Appointment[]>(queryKey, (current) =>
         markAppointmentCancelled(current, appointment.id),
       );
 
       onOptimisticCancel?.(appointment);
-      return { previousAppointments, previousStatus };
+      return {
+        previousAppointments,
+        previousStatus,
+        ...(previousIndex !== undefined && previousIndex >= 0 ? { previousIndex } : {}),
+      };
     },
     onError: (error, appointment, context) => {
       if (context) {

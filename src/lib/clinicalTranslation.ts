@@ -16,12 +16,21 @@
  * - Space Complexity: O(N) for string representation and bounded O(K) cache memory.
  */
 
-import type { MedicalRecord } from '@/types';
+import type { MedicalRecord, TranscriptSegment } from '@/types';
 
 export type SupportedLanguage = 'es' | 'fr' | 'ar' | 'pt' | 'de' | 'zh' | 'sw';
+export type SubtitleLanguage = 'en' | SupportedLanguage;
 
 export interface LanguageMeta {
   code: SupportedLanguage;
+  name: string;
+  nativeName: string;
+  flag: string;
+  dir: 'ltr' | 'rtl';
+}
+
+export interface SubtitleLanguageOption {
+  code: SubtitleLanguage;
   name: string;
   nativeName: string;
   flag: string;
@@ -37,6 +46,25 @@ export const SUPPORTED_LANGUAGES: LanguageMeta[] = [
   { code: 'zh', name: 'Chinese', nativeName: '中文 (简体)', flag: '🇨🇳', dir: 'ltr' },
   { code: 'sw', name: 'Swahili', nativeName: 'Kiswahili', flag: '🇰🇪', dir: 'ltr' },
 ];
+
+export const SUBTITLE_LANGUAGES: readonly SubtitleLanguageOption[] = [
+  { code: 'en', name: 'English (Original)', nativeName: 'English', flag: '🇺🇸', dir: 'ltr' },
+  ...SUPPORTED_LANGUAGES,
+];
+
+const SUBTITLE_LANGUAGE_MAP: ReadonlyMap<string, SubtitleLanguageOption> = new Map(
+  SUBTITLE_LANGUAGES.map((lang) => [lang.code, lang]),
+);
+
+/** O(1) validation for persisted or user-selected subtitle language codes. */
+export function isValidSubtitleLanguage(value: unknown): value is SubtitleLanguage {
+  return typeof value === 'string' && SUBTITLE_LANGUAGE_MAP.has(value);
+}
+
+/** O(1) metadata lookup for a subtitle language code (defaults to English). */
+export function getSubtitleLanguageMeta(lang: SubtitleLanguage): SubtitleLanguageOption {
+  return SUBTITLE_LANGUAGE_MAP.get(lang) ?? SUBTITLE_LANGUAGES[0]!;
+}
 
 export const MANDATORY_TRANSLATION_WATERMARK = 'Automated translation — verify with physician';
 
@@ -814,7 +842,160 @@ const CLINICAL_LEXICON: Record<string, Record<SupportedLanguage, string>> = {
     zh: '每12小时一次',
     sw: 'kila masaa 12',
   },
+
+  // Live Telemedicine Consultation Conversational & Clinical Phrases (#259)
+  'how are you feeling today': {
+    es: '¿Cómo se siente hoy?',
+    fr: 'Comment vous sentez-vous aujourd’hui ?',
+    ar: 'كيف تشعر اليوم؟',
+    pt: 'Como você está se sentindo hoje?',
+    de: 'Wie fühlen Sie sich heute?',
+    zh: '您今天感觉怎么样？',
+    sw: 'Unajisikiaje leo?',
+  },
+  'how are you feeling': {
+    es: '¿Cómo se siente?',
+    fr: 'Comment vous sentez-vous ?',
+    ar: 'كيف تشعر؟',
+    pt: 'Como você está se sentindo?',
+    de: 'Wie fühlen Sie sich?',
+    zh: '您感觉怎么样？',
+    sw: 'Unajisikiaje?',
+  },
+  'take a deep breath': {
+    es: 'Respire profundamente',
+    fr: 'Prenez une grande inspiration',
+    ar: 'خذ نفساً عميقاً',
+    pt: 'Respire fundo',
+    de: 'Atmen Sie tief ein',
+    zh: '深呼吸',
+    sw: 'Vuta pumzi ndefu',
+  },
+  'where does it hurt': {
+    es: '¿Dónde le duele?',
+    fr: 'Où avez-vous mal ?',
+    ar: 'أين يؤلمك؟',
+    pt: 'Onde dói?',
+    de: 'Wo tut es weh?',
+    zh: '哪里疼？',
+    sw: 'Wapi panakuuma?',
+  },
+  'do you have any allergies': {
+    es: '¿Tiene alguna alergia?',
+    fr: 'Avez-vous des allergies ?',
+    ar: 'هل لديك أي حساسية؟',
+    pt: 'Você tem alguma alergia?',
+    de: 'Haben Sie irgendwelche Allergien?',
+    zh: '您有过敏史吗？',
+    sw: 'Je, una mzio wowote?',
+  },
+  'blood pressure': {
+    es: 'presión arterial',
+    fr: 'tension artérielle',
+    ar: 'ضغط الدم',
+    pt: 'pressão arterial',
+    de: 'Blutdruck',
+    zh: '血压',
+    sw: 'shinikizo la damu',
+  },
+  'heart rate': {
+    es: 'frecuencia cardíaca',
+    fr: 'fréquence cardiaque',
+    ar: 'معدل ضربات القلب',
+    pt: 'frequência cardíaca',
+    de: 'Herzfrequenz',
+    zh: '心率',
+    sw: 'mapigo ya moyo',
+  },
+  'side effects': {
+    es: 'efectos secundarios',
+    fr: 'effets secondaires',
+    ar: 'الآثار الجانبية',
+    pt: 'efeitos colaterais',
+    de: 'Nebenwirkungen',
+    zh: '副作用',
+    sw: 'madhara ya dawa',
+  },
+  'sore throat': {
+    es: 'dolor de garganta',
+    fr: 'mal de gorge',
+    ar: 'التهاب الحلق',
+    pt: 'dor de garganta',
+    de: 'Halsschmerzen',
+    zh: '喉咙痛',
+    sw: 'maumivu ya koo',
+  },
+  'drink plenty of water': {
+    es: 'beba mucha agua',
+    fr: 'buvez beaucoup d’eau',
+    ar: 'اشرب الكثير من الماء',
+    pt: 'beba bastante água',
+    de: 'trinken Sie viel Wasser',
+    zh: '多喝水',
+    sw: 'kunywa maji mengi',
+  },
+  'take your medication': {
+    es: 'tome su medicamento',
+    fr: 'prenez votre médicament',
+    ar: 'تناول دواءك',
+    pt: 'tome sua medicação',
+    de: 'nehmen Sie Ihr Medikament ein',
+    zh: '按时服药',
+    sw: 'tumia dawa yako',
+  },
+  'follow up': {
+    es: 'seguimiento',
+    fr: 'suivi',
+    ar: 'متابعة',
+    pt: 'acompanhamento',
+    de: 'Nachsorge',
+    zh: '随访',
+    sw: 'ufuatiliaji',
+  },
+  'prescription': {
+    es: 'prescripción',
+    fr: 'ordonnance',
+    ar: 'وصفة طبية',
+    pt: 'prescrição',
+    de: 'Rezept',
+    zh: '处方',
+    sw: 'maagizo ya dawa',
+  },
+  'dizziness': {
+    es: 'mareos',
+    fr: 'vertiges',
+    ar: 'دوخة',
+    pt: 'tontura',
+    de: 'Schwindel',
+    zh: '头晕',
+    sw: 'kizunguzungu',
+  },
+  'nausea': {
+    es: 'náuseas',
+    fr: 'nausées',
+    ar: 'غثيان',
+    pt: 'náusea',
+    de: 'Übelkeit',
+    zh: '恶心',
+    sw: 'kichefuchefu',
+  },
+  'allergic to': {
+    es: 'alérgico a',
+    fr: 'allergique à',
+    ar: 'لديه حساسية من',
+    pt: 'alérgico a',
+    de: 'allergisch gegen',
+    zh: '对……过敏',
+    sw: 'mwenye mzio wa',
+  },
 };
+
+// Pre-sorted longest-first phrase list and single compiled regex for O(N) translation passes.
+const SORTED_LEXICON_TERMS = Object.keys(CLINICAL_LEXICON).sort((a, b) => b.length - a.length);
+const LEXICON_MATCH_REGEX = new RegExp(
+  `\\b(?:${SORTED_LEXICON_TERMS.map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})\\b`,
+  'gi',
+);
 
 /**
  * LRU In-Memory Translation Cache
@@ -851,6 +1032,11 @@ class TranslationCache {
 
 const memoryCache = new TranslationCache();
 
+/** Clears the in-memory translation LRU cache (useful for tests). */
+export function clearTranslationCache(): void {
+  memoryCache.clear();
+}
+
 /**
  * Sanitizes input text to neutralize accidentally embedded identity tokens or sensitive numbers
  * while preserving valid clinical dosages and terms.
@@ -867,9 +1053,10 @@ function sanitizeClinicalText(text: string): string {
 
 /**
  * Deterministic clinical phrase translation engine.
- * Matches multi-word medical idioms and clinical terms in order of decreasing length.
- * Time Complexity: O(M * N) where M is dictionary count and N is text length.
- * Space Complexity: O(N) for translated string.
+ * Matches multi-word medical idioms and clinical terms in a single precompiled pass.
+ *
+ * Time Complexity: O(N) where N is text length (O(1) on LRU cache hit).
+ * Space Complexity: O(N) for translated string + O(K) bounded cache (K <= 128).
  */
 export function translateClinicalText(text: string, targetLang: SupportedLanguage): string {
   if (!text || !text.trim()) return '';
@@ -890,19 +1077,10 @@ export function translateClinicalText(text: string, targetLang: SupportedLanguag
     return translatedExact;
   }
 
-  // Tokenize and replace multi-word and clinical dictionary phrases
-  // Sort keys descending by length so longer multi-word phrases match first
-  const sortedTerms = Object.keys(CLINICAL_LEXICON).sort((a, b) => b.length - a.length);
-
-  let result = sanitized;
-  for (const term of sortedTerms) {
-    const replacement = CLINICAL_LEXICON[term]?.[targetLang];
-    if (!replacement) continue;
-
-    // Case-insensitive boundary match
-    const regex = new RegExp(`\\b${term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi');
-    result = result.replace(regex, replacement);
-  }
+  // Single-pass longest-first phrase replacement
+  const result = sanitized.replace(LEXICON_MATCH_REGEX, (matched) => {
+    return CLINICAL_LEXICON[matched.toLowerCase()]?.[targetLang] ?? matched;
+  });
 
   memoryCache.set(cacheKey, result);
   return result;
@@ -941,4 +1119,277 @@ export function translateMedicalRecord(
     notes: translatedNotes,
     labels: UI_LABELS[targetLang] || UI_LABELS.es,
   };
+}
+
+/* ─── Live Telemedicine Subtitle Streaming Translation (#259) ──────── */
+
+export const SUBTITLE_LANGUAGE_STORAGE_KEY = 'heliora:patient-subtitle-language';
+export const SUBTITLE_DUAL_DISPLAY_STORAGE_KEY = 'heliora:patient-subtitle-dual-display';
+export const SUBTITLE_PREFERENCE_EVENT = 'heliora:subtitle-preference-changed';
+
+export type SubtitleTranslationProvider = (
+  text: string,
+  targetLang: SupportedLanguage,
+  signal?: AbortSignal,
+) => Promise<string> | string;
+
+export interface TranslatedTranscriptSegment {
+  segmentId: string;
+  speaker: TranscriptSegment['speaker'];
+  originalText: string;
+  translatedText: string;
+  targetLanguage: SubtitleLanguage;
+  dir: 'ltr' | 'rtl';
+  isFinal: boolean;
+  isTranslated: boolean;
+  timestamp: number;
+  translatedAt: string;
+}
+
+export function getSubtitleLanguageStorageKey(patientAddress?: string | null): string {
+  const trimmed = patientAddress?.trim();
+  return trimmed ? `${SUBTITLE_LANGUAGE_STORAGE_KEY}:${trimmed}` : SUBTITLE_LANGUAGE_STORAGE_KEY;
+}
+
+export function getDualDisplayStorageKey(patientAddress?: string | null): string {
+  const trimmed = patientAddress?.trim();
+  return trimmed
+    ? `${SUBTITLE_DUAL_DISPLAY_STORAGE_KEY}:${trimmed}`
+    : SUBTITLE_DUAL_DISPLAY_STORAGE_KEY;
+}
+
+/**
+ * Reads the persisted patient subtitle language preference from localStorage.
+ * Falls back from wallet-scoped key to global key, defaulting to `'en'`.
+ * Time Complexity: O(1), Space Complexity: O(1).
+ */
+export function getSavedSubtitleLanguage(patientAddress?: string | null): SubtitleLanguage {
+  if (typeof window === 'undefined' || !window.localStorage) return 'en';
+  try {
+    const scopedKey = getSubtitleLanguageStorageKey(patientAddress);
+    const scoped = window.localStorage.getItem(scopedKey);
+    if (isValidSubtitleLanguage(scoped)) return scoped;
+
+    if (scopedKey !== SUBTITLE_LANGUAGE_STORAGE_KEY) {
+      const globalPref = window.localStorage.getItem(SUBTITLE_LANGUAGE_STORAGE_KEY);
+      if (isValidSubtitleLanguage(globalPref)) return globalPref;
+    }
+  } catch {
+    /* ignore storage access failures (e.g. private mode) */
+  }
+  return 'en';
+}
+
+/**
+ * Persists the patient's preferred live subtitle language in settings storage
+ * and notifies active telemedicine views in the same tab.
+ * Time Complexity: O(1), Space Complexity: O(1).
+ */
+export function saveSubtitleLanguage(
+  language: SubtitleLanguage,
+  patientAddress?: string | null,
+): void {
+  if (!isValidSubtitleLanguage(language)) return;
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const scopedKey = getSubtitleLanguageStorageKey(patientAddress);
+    window.localStorage.setItem(scopedKey, language);
+    if (scopedKey !== SUBTITLE_LANGUAGE_STORAGE_KEY) {
+      window.localStorage.setItem(SUBTITLE_LANGUAGE_STORAGE_KEY, language);
+    }
+    window.dispatchEvent(
+      new CustomEvent(SUBTITLE_PREFERENCE_EVENT, {
+        detail: { language, patientAddress: patientAddress ?? null },
+      }),
+    );
+  } catch {
+    /* ignore storage quota / access errors */
+  }
+}
+
+/** Reads whether dual-language subtitles (original + translated) are enabled (default `true`). */
+export function getSavedDualSubtitlesEnabled(patientAddress?: string | null): boolean {
+  if (typeof window === 'undefined' || !window.localStorage) return true;
+  try {
+    const scopedKey = getDualDisplayStorageKey(patientAddress);
+    const raw =
+      window.localStorage.getItem(scopedKey) ??
+      window.localStorage.getItem(SUBTITLE_DUAL_DISPLAY_STORAGE_KEY);
+    if (raw === 'false') return false;
+    if (raw === 'true') return true;
+  } catch {
+    /* ignore storage access errors */
+  }
+  return true;
+}
+
+/** Persists the dual-subtitle display preference and notifies active telemedicine views. */
+export function saveDualSubtitlesEnabled(
+  enabled: boolean,
+  patientAddress?: string | null,
+): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const scopedKey = getDualDisplayStorageKey(patientAddress);
+    const serialized = enabled ? 'true' : 'false';
+    window.localStorage.setItem(scopedKey, serialized);
+    if (scopedKey !== SUBTITLE_DUAL_DISPLAY_STORAGE_KEY) {
+      window.localStorage.setItem(SUBTITLE_DUAL_DISPLAY_STORAGE_KEY, serialized);
+    }
+    window.dispatchEvent(
+      new CustomEvent(SUBTITLE_PREFERENCE_EVENT, {
+        detail: { dualEnabled: enabled, patientAddress: patientAddress ?? null },
+      }),
+    );
+  } catch {
+    /* ignore storage quota / access errors */
+  }
+}
+
+/**
+ * Translates a single live telemedicine transcript segment into `targetLanguage`.
+ * Uses the zero-telemetry client-side clinical engine by default, or an injected
+ * async translation provider with graceful fallback on provider failure.
+ *
+ * Time Complexity: O(N) for local engine (O(1) on LRU cache hit).
+ * Space Complexity: O(N) for translated segment text.
+ */
+export async function translateTranscriptSegment(
+  segment: TranscriptSegment,
+  targetLanguage: SubtitleLanguage,
+  options?: {
+    provider?: SubtitleTranslationProvider;
+    signal?: AbortSignal;
+  },
+): Promise<TranslatedTranscriptSegment> {
+  const originalText = segment.text.trim();
+  const meta = getSubtitleLanguageMeta(targetLanguage);
+
+  if (targetLanguage === 'en' || !originalText) {
+    return {
+      segmentId: segment.id,
+      speaker: segment.speaker,
+      originalText,
+      translatedText: originalText,
+      targetLanguage,
+      dir: 'ltr',
+      isFinal: segment.isFinal,
+      isTranslated: false,
+      timestamp: segment.timestamp,
+      translatedAt: new Date().toISOString(),
+    };
+  }
+
+  let translatedText: string;
+  if (options?.provider) {
+    try {
+      const sanitized = sanitizeClinicalText(originalText);
+      translatedText = await options.provider(sanitized, targetLanguage, options.signal);
+    } catch (err) {
+      if (options.signal?.aborted) {
+        throw err;
+      }
+      translatedText = translateClinicalText(originalText, targetLanguage);
+    }
+  } else {
+    translatedText = translateClinicalText(originalText, targetLanguage);
+  }
+
+  return {
+    segmentId: segment.id,
+    speaker: segment.speaker,
+    originalText,
+    translatedText,
+    targetLanguage,
+    dir: meta.dir,
+    isFinal: segment.isFinal,
+    isTranslated: true,
+    timestamp: segment.timestamp,
+    translatedAt: new Date().toISOString(),
+  };
+}
+
+export interface SubtitleTranslationStreamOptions {
+  targetLanguage: SubtitleLanguage;
+  provider?: SubtitleTranslationProvider;
+  onTranslated: (result: TranslatedTranscriptSegment) => void;
+  onError?: (error: unknown) => void;
+}
+
+export interface SubtitleTranslationStream {
+  push: (segment: TranscriptSegment) => Promise<TranslatedTranscriptSegment | null>;
+  setTargetLanguage: (language: SubtitleLanguage) => void;
+  dispose: () => void;
+}
+
+/**
+ * Ordered streaming adapter for live telemedicine subtitles.
+ * Aborts superseded in-flight translations and uses monotonic sequence numbers so
+ * slower async responses never overwrite newer transcript segments.
+ *
+ * Time Complexity: O(1) control overhead per pushed segment + O(N) translation.
+ * Space Complexity: O(1) — retains only the latest segment reference and active AbortController.
+ */
+export function createSubtitleTranslationStream(
+  options: SubtitleTranslationStreamOptions,
+): SubtitleTranslationStream {
+  let currentLanguage: SubtitleLanguage = options.targetLanguage;
+  let lastSegment: TranscriptSegment | null = null;
+  let latestSeq = 0;
+  let activeController: AbortController | null = null;
+  let disposed = false;
+
+  const push = async (segment: TranscriptSegment): Promise<TranslatedTranscriptSegment | null> => {
+    if (disposed) return null;
+    lastSegment = segment;
+
+    if (activeController) {
+      activeController.abort();
+      activeController = null;
+    }
+
+    const seq = ++latestSeq;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    activeController = controller;
+
+    try {
+      const result = await translateTranscriptSegment(segment, currentLanguage, {
+        ...(options.provider ? { provider: options.provider } : {}),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+
+      if (disposed || seq !== latestSeq) {
+        return null;
+      }
+
+      options.onTranslated(result);
+      return result;
+    } catch (err) {
+      if (disposed || seq !== latestSeq || controller?.signal.aborted) {
+        return null;
+      }
+      options.onError?.(err);
+      return null;
+    }
+  };
+
+  const setTargetLanguage = (language: SubtitleLanguage) => {
+    if (disposed || !isValidSubtitleLanguage(language)) return;
+    currentLanguage = language;
+    if (lastSegment) {
+      void push(lastSegment);
+    }
+  };
+
+  const dispose = () => {
+    disposed = true;
+    latestSeq += 1;
+    if (activeController) {
+      activeController.abort();
+      activeController = null;
+    }
+    lastSegment = null;
+  };
+
+  return { push, setTargetLanguage, dispose };
 }
