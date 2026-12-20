@@ -154,3 +154,6 @@ NEXT_PUBLIC_API_URL=https://api.heliora.io/v1
 ## License
 
 This project is licensed under the MIT License - see the [License](License) file for details.
+## Security
+
+Review the [Security Policy](./SECURITY.md) and [Security Response and Threat Model](./docs/security-policy.md) before reporting vulnerabilities or conducting security research.
