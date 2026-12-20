@@ -8,12 +8,14 @@ import {
   markAppointmentCancelled,
   rollbackAppointmentCancellation,
   useCancelAppointmentMutation,
+  useRescheduleAppointmentMutation,
 } from '@/services/appointmentMutations';
 import { cancelAppointmentWithPenalty } from '@/services/api.service';
 import type { Appointment } from '@/types';
 
 jest.mock('@/services/api.service', () => ({
   cancelAppointmentWithPenalty: jest.fn(),
+  rescheduleAppointment: jest.fn(),
   shareRecord: jest.fn(),
 }));
 
@@ -181,5 +183,21 @@ describe('useCancelAppointmentMutation', () => {
     expect(typeof retry).toBe('function');
 
     await act(async () => resolveA2({ ...a2, status: 'cancelled' }));
+  });
+});
+
+describe('useRescheduleAppointmentMutation', () => {
+  it('submits a single atomic reschedule request and refreshes appointment caches', async () => {
+    const { rescheduleAppointment } = jest.requireMock('@/services/api.service') as { rescheduleAppointment: jest.Mock };
+    const updated = { ...a1, datetime: '2026-12-02T10:00:00.000Z' };
+    rescheduleAppointment.mockResolvedValue(updated);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    const invalidate = jest.spyOn(client, 'invalidateQueries');
+    const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+    const { result } = renderHook(() => useRescheduleAppointmentMutation(), { wrapper });
+    await act(async () => result.current.mutateAsync({ appointmentId: a1.id, slotId: 'slot-new' }));
+    expect(rescheduleAppointment).toHaveBeenCalledWith(a1.id, 'slot-new');
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['appointments'] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['doctor-appointments'] });
   });
 });

@@ -1,4 +1,4 @@
-import { assessPediatricDose } from '@/services/drugInteractionService';
+import { assessPediatricDose, checkMedicationInteractions } from '@/services/drugInteractionService';
 
 describe('assessPediatricDose', () => {
   const window = { weightKg: 20, minimumMgPerKg: 5, maximumMgPerKg: 10 };
@@ -23,5 +23,19 @@ describe('assessPediatricDose', () => {
     { doseMg: Number.NaN, ...window },
   ])('rejects invalid measurements and ranges: %p', (params) => {
     expect(assessPediatricDose(params)).toBeNull();
+  });
+});
+
+describe('checkMedicationInteractions', () => {
+  it('flags a contraindicated warfarin and NSAID pair as a major conflict', async () => {
+    const result = await checkMedicationInteractions({
+      proposedPrescription: 'Ibuprofen 400mg',
+      activeMedications: ['Warfarin 5mg'],
+      allergies: [],
+    });
+    expect(result.hasSevereContraindications).toBe(true);
+    expect(result.conflicts).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'drug_interaction', severity: 'severe' }),
+    ]));
   });
 });

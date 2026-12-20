@@ -8,6 +8,7 @@ import { withVideoRoom } from '@/lib/video';
 import NewRecordForm from './NewRecordForm';
 import RecordDetailDrawer from '@/components/records/RecordDetailDrawer';
 import DoctorAppointmentDrawer from '@/components/appointments/DoctorAppointmentDrawer';
+import PatientHistoryDrawer from './PatientHistoryDrawer';
 import { Lock, FileText, AlertTriangle, Activity } from 'lucide-react';
 
 interface Props {
@@ -28,6 +29,7 @@ function AppointmentCard({ appointment: rawAppointment }: Props) {
   const [showRecordForm, setShowRecordForm] = useState(false);
   const [selectedRecord, setSelectedRecord] = useState<MedicalRecord | null>(null);
   const [showDoctorDrawer, setShowDoctorDrawer] = useState(false);
+  const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
 
   const intake =
     appointment.intakeSummary || appointment.intakeQuestionnaire?.previewSummary;
@@ -120,6 +122,11 @@ function AppointmentCard({ appointment: rawAppointment }: Props) {
               <FileText className="w-3.5 h-3.5 text-green" />
               Open Consultation Brief
             </button>
+            <button
+              type="button"
+              onClick={() => setShowHistoryDrawer(true)}
+              className="rounded-md border border-border px-3 py-1.5 text-xs font-semibold text-text-1 hover:bg-surface-hover"
+            >Patient clinical history</button>
           </div>
 
           {/* Formatted Medical Intake Summary */}
@@ -237,6 +244,13 @@ function AppointmentCard({ appointment: rawAppointment }: Props) {
         <DoctorAppointmentDrawer
           appointment={appointment}
           onClose={() => setShowDoctorDrawer(false)}
+        />
+      )}
+      {showHistoryDrawer && (
+        <PatientHistoryDrawer
+          patientAddress={appointment.patientAddress}
+          patientName={appointment.patientName}
+          onClose={() => setShowHistoryDrawer(false)}
         />
       )}
     </div>

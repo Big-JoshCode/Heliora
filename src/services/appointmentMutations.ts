@@ -3,6 +3,7 @@
 import { useMutation, useQueryClient, type QueryKey } from '@tanstack/react-query';
 import {
   cancelAppointmentWithPenalty,
+  rescheduleAppointment,
   shareRecord,
   type ApiError,
 } from '@/services/api.service';
@@ -25,6 +26,20 @@ import type { Appointment } from '@/types';
 
 /** Mutation key shared by every in-flight cancellation, used to coordinate refetches. */
 export const CANCEL_APPOINTMENT_MUTATION_KEY = ['appointments', 'cancel'] as const;
+
+export function useRescheduleAppointmentMutation(options?: { onSuccess?: (appointment: Appointment) => void }) {
+  const queryClient = useQueryClient();
+  return useMutation<Appointment, ApiError, { appointmentId: string; slotId: string }>({
+    mutationKey: ['appointments', 'reschedule'],
+    mutationFn: ({ appointmentId, slotId }) => rescheduleAppointment(appointmentId, slotId),
+    onSuccess: (appointment) => {
+      void queryClient.invalidateQueries({ queryKey: ['appointments'] });
+      void queryClient.invalidateQueries({ queryKey: ['patient-appointments'] });
+      void queryClient.invalidateQueries({ queryKey: ['doctor-appointments'] });
+      options?.onSuccess?.(appointment);
+    },
+  });
+}
 
 /** Identifies the booking race where another patient claimed the selected slot. */
 export function isSlotTakenError(error: Partial<ApiError> | undefined): boolean {
