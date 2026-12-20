@@ -673,3 +673,63 @@ export async function dispatchEmergencyWebhook(
   }
   throw lastError ?? new Error('Emergency dispatch failed.');
 }
+
+
+export interface EmergencyDisclosurePayload {
+  type: 'heliora.emergency_disclosure.v1';
+  disclosureId: string;
+  requestId: string;
+  patientAddress: string;
+  physicianAddress: string;
+  justification: string;
+  disclosedAt: string;
+}
+
+export interface SignedEmergencyDisclosure {
+  payload: EmergencyDisclosurePayload;
+  message: string;
+  signature: string;
+}
+
+export const PATIENT_SECURITY_LOG_NAMESPACE = 'heliora-patient-security-log';
+
+const patientSecurityLogStore = createEncryptedLocalStore<SignedEmergencyDisclosure[]>({
+  namespace: PATIENT_SECURITY_LOG_NAMESPACE,
+});
+
+export async function recordEmergencyDisclosure(
+  input: {
+    requestId: string;
+    patientAddress: string;
+    justification: string;
+    physicianKeypair: Keypair;
+  },
+  store: EncryptedLocalStore<SignedEmergencyDisclosure[]> = patientSecurityLogStore,
+): Promise<SignedEmergencyDisclosure> {
+  const justification = input.justification.trim();
+  if (!justification) throw new Error('Emergency disclosure justification is required.');
+  if (!input.requestId.trim() || !input.patientAddress.trim()) {
+    throw new Error('Request ID and patient address are required.');
+  }
+
+  const randomId = crypto.getRandomValues(new Uint8Array(16));
+  const payload: EmergencyDisclosurePayload = {
+    type: 'heliora.emergency_disclosure.v1',
+    disclosureId: Array.from(randomId, (byte) => byte.toString(16).padStart(2, '0')).join(''),
+    requestId: input.requestId,
+    patientAddress: input.patientAddress,
+    physicianAddress: input.physicianKeypair.publicKey(),
+    justification,
+    disclosedAt: new Date().toISOString(),
+  };
+  const message = JSON.stringify(payload);
+  const entry: SignedEmergencyDisclosure = {
+    payload,
+    message,
+    signature: input.physicianKeypair.sign(Buffer.from(message, 'utf8')).toString('hex'),
+  };
+
+  const log = (await store.load(input.patientAddress)) ?? [];
+  await store.save(input.patientAddress, [...log, entry]);
+  return entry;
+}
