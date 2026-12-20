@@ -4,6 +4,10 @@ import { useWalletStore } from '@/store/useWalletStore';
 import { useAuthStore } from '@/store/authStore';
 import { sessionSync, type SessionEvent } from '@/lib/sessionSync';
 
+import { generateSecureToken } from "../lib/crypto";
+
+const sessionId = generateSecureToken(32);
+
 export function useSessionSync() {
   const router = useRouter();
   const { publicKey, disconnect } = useWalletStore();
