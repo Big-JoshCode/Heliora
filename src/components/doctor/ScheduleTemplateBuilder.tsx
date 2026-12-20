@@ -46,6 +46,7 @@ import {
   type PresetTemplateKey,
 } from '@/lib/scheduleTemplates';
 import { traceUserAction } from '@/lib/sentry';
+import { buildWeeklyRRule } from '@/lib/rrule';
 import { useWalletStore } from '@/store/useWalletStore';
 import ScheduleOverridePicker from './ScheduleOverridePicker';
 import SlotBatchPublisher from './SlotBatchPublisher';
@@ -581,6 +582,16 @@ function SchedulePublisher({
     });
   }, [template, settings.overrides, weeks, address, bufferMinutes]);
 
+  const previewSlots = useMemo(() => {
+    if (!template || !address) return [];
+    const tomorrow = new Date();
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    return generateSlots({ template, overrides: settings.overrides, from: tomorrow, days: 60, doctorId: address, bufferMinutes });
+  }, [template, settings.overrides, address, bufferMinutes]);
+  const recurrenceRule = useMemo(() => template?.blocks.length
+    ? buildWeeklyRRule(template.blocks.map((block) => block.day), 1, 9)
+    : null, [template]);
+
   useEffect(() => {
     setConflicts(null);
   }, [slots]);
@@ -689,6 +700,10 @@ function SchedulePublisher({
           Publish {slots.length} slots
         </button>
       </div>
+      <p className="text-2xs text-text-3" aria-live="polite">
+        60-day schedule preview: <strong className="text-text-1">{previewSlots.length}</strong> upcoming slots, including date overrides.
+      </p>
+      {recurrenceRule && <p className="text-2xs text-text-3">RFC 5545 cadence: <code>{recurrenceRule}</code></p>}
 
       {tooMany && (
         <p className="text-2xs" style={{ color: '#FCD34D' }}>

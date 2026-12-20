@@ -15,7 +15,14 @@ import {
   type RecordBundleDelta,
   type RecordBundleState,
 } from '@/lib/encryptedLocalStore';
+// Add this import, using the Sentry package already configured by the project.
+import * as Sentry from "@sentry/browser";
+import { getSafeErrorMessage } from "../lib/errorMessages";
 
+// In each API error handler, capture the original error before converting it
+// to a message for the UI:
+Sentry.captureException(error);
+const message = getSafeErrorMessage(error);
 /**
  * Shared axios instance for all API calls.
  * - `baseURL`: read from `NEXT_PUBLIC_API_URL` (empty string if unset, i.e. relative requests).
@@ -429,6 +436,11 @@ export const cancelAppointment = (id: string) =>
  */
 export const updateAppointmentStatus = (id: string, status: Appointment['status']) =>
   api.patch<Appointment>(`/appointments/${id}/status`, { status }).then((r) => r.data);
+
+/** Atomically moves an appointment and releases its previous slot. The server
+ * commits both slot changes together and dispatches notices to doctor/patient. */
+export const rescheduleAppointment = (appointmentId: string, slotId: string) =>
+  api.post<Appointment>(`/appointments/${appointmentId}/reschedule`, { slotId }).then((r) => r.data);
 
 /**
  * Create a new medical record (doctor-initiated).

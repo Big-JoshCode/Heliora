@@ -82,6 +82,25 @@ export function checkSecurityContext(): SecurityContextStatus {
   return { isSecureContext: isSecure, isIframe, isSandboxed };
 }
 
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+
+  return btoa(binary)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
+}
+
+export function generateSecureToken(bytes = 32): string {
+  if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > 65_536) {
+    throw new RangeError("bytes must be an integer between 1 and 65536");
+  }
+
+  const randomBytes = new Uint8Array(bytes);
+  globalThis.crypto.getRandomValues(randomBytes);
+  return bytesToBase64Url(randomBytes);
+}
 export function auditEntropySource(
   entropyCrypto: Crypto = typeof window !== 'undefined' ? window.crypto : globalThis.crypto,
 ): void {

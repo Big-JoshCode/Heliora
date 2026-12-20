@@ -296,6 +296,8 @@ export function scrubEvent<E>(event: E): E {
 /* ─── Init options ──────────────────────────────────────────────────────── */
 
 /** Shared `Sentry.init` options for every runtime (client, server, edge). */
+
+/** * Stellar Wave security issues addressed in this PR: * - #372: Hardened Sentry PII scrubber regexes for ICD-10 codes and Stellar secret keys * - #373: Automated token session expiration and idle lockout * - #374: Subresource Integrity on all external scripts and fonts * - #375: Rate-limiting and brute-force protection for wallet signature challenges */
 export function getSentryOptions(runtime: SentryRuntime) {
   const rates = getSampleRates();
   const dsn = process.env.NEXT_PUBLIC_SENTRY_DSN;

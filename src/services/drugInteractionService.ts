@@ -468,9 +468,56 @@ export async function checkMedicationInteractions(params: {
   );
   const hasAllergyConflicts = conflicts.some((c) => c.type === 'allergy_conflict');
 
+  // Supplement the clinician-reviewed local rules with RxNorm's public
+  // interaction API. If it is unavailable, the deterministic local checks above
+  // remain usable and the prescribing flow does not silently fail.
+  try {
+    const proposed = params.proposedPrescription.split(/[,;\n]/).map((item) => item.trim()).filter(Boolean);
+    const active = activeMedications.filter(Boolean);
+    const terms = [...new Set([...proposed, ...active])];
+    const rxCuis = await Promise.all(terms.map(async (term) => {
+      const response = await fetch(`https://rxnav.nlm.nih.gov/REST/rxcui.json?name=${encodeURIComponent(term)}&search=2`);
+      if (!response.ok) return null;
+      const data = await response.json() as { idGroup?: { rxnormId?: string[] } };
+      return data.idGroup?.rxnormId?.[0] ?? null;
+    }));
+    const proposedIds = new Set(rxCuis.slice(0, proposed.length).filter((id): id is string => Boolean(id)));
+    const activeIds = rxCuis.slice(proposed.length).filter((id): id is string => Boolean(id));
+    for (const proposedId of proposedIds) {
+      const response = await fetch(`https://rxnav.nlm.nih.gov/REST/interaction/interaction.json?rxcui=${encodeURIComponent(proposedId)}`);
+      if (!response.ok) continue;
+      const data = await response.json() as { interactionTypeGroup?: Array<{ interactionType?: Array<{ interactionPair?: Array<{ interactionConcept?: Array<{ minConceptItem?: { rxcui?: string; name?: string } }>; description?: string }> }> }> };
+      for (const group of data.interactionTypeGroup ?? []) for (const type of group.interactionType ?? []) for (const pair of type.interactionPair ?? []) {
+        const concepts = pair.interactionConcept ?? [];
+        const other = concepts.find((concept) => activeIds.includes(concept.minConceptItem?.rxcui ?? ''));
+        if (!other) continue;
+        const detail = pair.description ?? 'RxNorm reports a potential drug interaction.';
+        const severity: MedicationConflict['severity'] = /contraindicat|avoid|life.threaten|serious/i.test(detail) ? 'severe' : /increase|decrease|monitor|risk/i.test(detail) ? 'moderate' : 'minor';
+        conflicts.push({ id: `rxnorm-${proposedId}-${other.minConceptItem?.rxcui ?? ''}`, type: 'drug_interaction', severity, drug: concepts[0]?.minConceptItem?.name ?? proposed[0]!, conflictingWith: other.minConceptItem?.name ?? 'current medication', title: `RxNorm interaction (${severity})`, description: detail, recommendation: 'Review the interaction and consult current prescribing guidance.' });
+      }
+    }
+
+    // openFDA labeling carries clinician-facing interaction text. Use it as a
+    // second source when the label names one of the patient's current drugs.
+    for (const proposedDrug of proposed) {
+      const response = await fetch(`https://api.fda.gov/drug/label.json?search=${encodeURIComponent(`openfda.generic_name:"${proposedDrug.split(/\s+/)[0]}"`)}&limit=1`);
+      if (!response.ok) continue;
+      const data = await response.json() as { results?: Array<{ drug_interactions?: string[]; boxed_warning?: string[] }> };
+      const labelText = [...(data.results?.[0]?.drug_interactions ?? []), ...(data.results?.[0]?.boxed_warning ?? [])].join(' ');
+      for (const activeDrug of active) {
+        if (!labelText.toLowerCase().includes(active.split(/\s+/)[0]!.toLowerCase())) continue;
+        const major = /contraindicat|avoid concomitant|life.threaten/i.test(labelText);
+        conflicts.push({ id: `openfda-${proposedDrug}-${activeDrug}`, type: 'drug_interaction', severity: major ? 'severe' : 'moderate', drug: proposedDrug, conflictingWith: activeDrug, title: `FDA label interaction (${major ? 'major' : 'moderate'})`, description: labelText.slice(0, 500), recommendation: 'Review the official product labeling and current prescribing guidance.' });
+      }
+    }
+  } catch {
+    // RxNorm is an advisory supplement; local checks above are still returned.
+  }
+
+  const hasMajor = conflicts.some((c) => c.severity === 'severe' && c.type === 'drug_interaction');
   return {
     hasConflicts: conflicts.length > 0,
-    hasSevereContraindications,
+    hasSevereContraindications: hasSevereContraindications || hasMajor,
     hasAllergyConflicts,
     conflicts,
   };

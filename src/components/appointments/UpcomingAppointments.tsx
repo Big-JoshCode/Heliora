@@ -4,6 +4,7 @@ import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { fetchAppointments } from '@/services/api.service';
 import { useCancelAppointmentMutation } from '@/services/appointmentMutations';
+import RescheduleModal from '@/components/appointments/RescheduleModal';
 import { useWalletStore } from '@/store/useWalletStore';
 import { isVideoLinkActive } from '@/lib/video';
 import { useToast } from '@/hooks/useToast';
@@ -26,6 +27,7 @@ export default function UpcomingAppointments() {
   const [waitingRoomAppt, setWaitingRoomAppt] = useState<Appointment | null>(null);
   const [drawerAppt, setDrawerAppt] = useState<Appointment | null>(null);
   const [surveyAppt, setSurveyAppt] = useState<Appointment | null>(null);
+  const [rescheduleAppt, setRescheduleAppt] = useState<Appointment | null>(null);
 
   const appointmentsQueryKey = ['patient-appointments', publicKey] as const;
 
@@ -221,6 +223,8 @@ export default function UpcomingAppointments() {
                   </button>
                 )}
                 {activeTab === 'upcoming' && (
+                  <>
+                  <button type="button" onClick={() => setRescheduleAppt(appt)} className="rounded-md border border-border px-2.5 py-1 text-xs font-medium text-text-2 hover:bg-surface-hover">Reschedule</button>
                   <button
                     onClick={() => setAppointmentToCancel(appt)}
                     disabled={cancelMutation.isPending}
@@ -228,6 +232,7 @@ export default function UpcomingAppointments() {
                   >
                     Cancel
                   </button>
+                  </>
                 )}
               </div>
             </div>
@@ -292,6 +297,7 @@ export default function UpcomingAppointments() {
       {surveyAppt && (
         <PostVisitSurvey appointment={surveyAppt} onClose={() => setSurveyAppt(null)} />
       )}
+      {rescheduleAppt && <RescheduleModal appointment={rescheduleAppt} onClose={() => setRescheduleAppt(null)} />}
     </div>
   );
 }

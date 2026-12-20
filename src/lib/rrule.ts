@@ -49,12 +49,24 @@ export function expandRecurringDates(baseDatetime: string, intervalWeeks: number
   const dates: string[] = [];
 
   for (let i = 0; i < count; i++) {
+    // Advance calendar days in local time so the appointment stays at the
+    // clinician's wall-clock time when a DST boundary changes the UTC offset.
     const d = new Date(baseDate.getTime());
     d.setDate(baseDate.getDate() + i * intervalWeeks * 7);
     dates.push(d.toISOString());
   }
 
   return dates;
+}
+
+/** Builds a weekly RFC 5545 rule from selected weekdays and a bounded count. */
+export function buildWeeklyRRule(days: number[], interval = 1, count = 1): string {
+  const byDay = ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'];
+  const selected = [...new Set(days)].filter((day) => Number.isInteger(day) && day >= 0 && day <= 6);
+  if (!selected.length || !Number.isInteger(count) || count < 1 || !Number.isInteger(interval) || interval < 1) {
+    throw new Error('Choose at least one weekday and a valid recurrence interval and count.');
+  }
+  return `RRULE:FREQ=WEEKLY;INTERVAL=${interval};BYDAY=${selected.sort((a,b) => a-b).map((day) => byDay[day]).join(',')};COUNT=${count}`;
 }
 
 /**

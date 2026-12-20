@@ -46,32 +46,205 @@ export class EncryptedStoreError extends Error {
 const KEY_DB = 'heliora-local-keys';
 const KEY_STORE = 'aes-gcm';
 
-function keyStoreRequest<T>(
+export interface SyncIdbTransactionOptions {
+  dbName: string;
+  storeName: string;
+  version?: number;
+  storeOptions?: IDBObjectStoreParameters;
+  /** Optional IndexedDB factory override (used for Safari/WebKit lifecycle testing). */
+  idbFactory?: IDBFactory;
+}
+
+/**
+ * Returns `true` when an error is a WebKit/W3C `TransactionInactiveError`
+ * thrown because an `IDBTransaction` auto-committed before a request was placed.
+ */
+export function isTransactionInactiveError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = 'name' in err ? String((err as { name?: unknown }).name) : '';
+  return name === 'TransactionInactiveError';
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === 'object' || typeof value === 'function') &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
+}
+
+/**
+ * Executes a single, strictly synchronous IndexedDB transaction block (#357).
+ *
+ * Safari / WebKit aggressively enforces W3C IndexedDB auto-commit: yielding to
+ * any non-IDB microtask (such as `await crypto.subtle.*`) while a transaction
+ * is open closes the transaction and causes `TransactionInactiveError`.
+ *
+ * This helper guarantees:
+ * 1. `run` is invoked synchronously in the same tick the transaction is opened.
+ * 2. Passing an `async` / Promise-returning callback is rejected immediately
+ *    (aborting the transaction and closing the DB) instead of hanging or failing
+ *    intermittently on WebKit.
+ * 3. `request.result` is captured inside `request.onsuccess` (WebKit-safe) and
+ *    `db.close()` runs exactly once across complete/abort/error/throw paths.
+ *
+ * Time: O(1) per single-key IndexedDB operation. Space: O(1).
+ */
+export function runSyncIdbTransaction<T>(
+  options: SyncIdbTransactionOptions,
   mode: IDBTransactionMode,
-  run: (store: IDBObjectStore) => IDBRequest<T>,
+  run: (store: IDBObjectStore, tx: IDBTransaction) => IDBRequest<T>,
 ): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const open = indexedDB.open(KEY_DB, 1);
-    open.onupgradeneeded = () => open.result.createObjectStore(KEY_STORE);
-    open.onerror = () => reject(open.error);
-    open.onsuccess = () => {
+  const factory = options.idbFactory ?? (typeof indexedDB !== 'undefined' ? indexedDB : undefined);
+  if (!factory) {
+    return Promise.reject(
+      new EncryptedStoreError('IndexedDB is not supported in this environment.'),
+    );
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let openedDb: IDBDatabase | null = null;
+
+    const finalize = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (openedDb) {
+        try {
+          openedDb.close();
+        } catch {
+          // Ignore close errors if connection is already closing.
+        }
+        openedDb = null;
+      }
+      fn();
+    };
+
+    let open: IDBOpenDBRequest;
+    try {
+      open = factory.open(options.dbName, options.version ?? 1);
+    } catch (err) {
+      return finalize(() => reject(err));
+    }
+
+    open.onupgradeneeded = () => {
       const db = open.result;
-      const tx = db.transaction(KEY_STORE, mode);
-      const request = run(tx.objectStore(KEY_STORE));
-      tx.oncomplete = () => {
-        db.close();
-        resolve(request.result);
+      if (!db.objectStoreNames.contains(options.storeName)) {
+        db.createObjectStore(options.storeName, options.storeOptions);
+      }
+    };
+
+    open.onerror = () =>
+      finalize(() =>
+        reject(open.error ?? new EncryptedStoreError(`Failed to open IndexedDB "${options.dbName}".`)),
+      );
+
+    open.onblocked = () =>
+      finalize(() =>
+        reject(new EncryptedStoreError(`IndexedDB "${options.dbName}" open request was blocked.`)),
+      );
+
+    open.onsuccess = () => {
+      openedDb = open.result;
+      let tx: IDBTransaction;
+      let request: IDBRequest<T>;
+      let capturedResult: T | undefined;
+      let hasResult = false;
+
+      try {
+        tx = openedDb.transaction(options.storeName, mode);
+        request = run(tx.objectStore(options.storeName), tx);
+      } catch (err) {
+        return finalize(() => reject(err));
+      }
+
+      if (isPromiseLike(request)) {
+        // Prevent an unhandled rejection if the mistakenly-async callback later fails
+        // after we abort its transaction.
+        void Promise.resolve(request).catch(() => undefined);
+        try {
+          tx.abort();
+        } catch {
+          // Transaction may already be inactive/aborted.
+        }
+        return finalize(() =>
+          reject(
+            new EncryptedStoreError(
+              'IndexedDB transaction callback must be strictly synchronous; await all Web Crypto promises before opening a transaction.',
+            ),
+          ),
+        );
+      }
+
+      request.onsuccess = () => {
+        capturedResult = request.result;
+        hasResult = true;
       };
-      tx.onabort = () => {
-        db.close();
-        reject(request.error ?? tx.error);
+
+      request.onerror = () => {
+        // Defer rejection to tx.onabort/tx.onerror when present, or reject immediately if aborted.
+        const err = request.error ?? tx.error ?? new EncryptedStoreError('IndexedDB request failed.');
+        finalize(() => reject(err));
       };
+
+      tx.oncomplete = () =>
+        finalize(() => resolve((hasResult ? capturedResult : request.result) as T));
+
+      tx.onabort = () =>
+        finalize(() =>
+          reject(request.error ?? tx.error ?? new EncryptedStoreError('IndexedDB transaction aborted.')),
+        );
+
+      tx.onerror = () =>
+        finalize(() =>
+          reject(request.error ?? tx.error ?? new EncryptedStoreError('IndexedDB transaction error.')),
+        );
     };
   });
 }
 
 /**
+ * Two-phase helper enforcing the Safari/WebKit IndexedDB + Web Crypto boundary (#357):
+ * - Phase 1 (`prepareAsync`): awaits all Web Crypto promises completely BEFORE any
+ *   IndexedDB database or transaction is opened.
+ * - Phase 2 (`runSyncTx`): opens a short-lived, strictly synchronous IndexedDB
+ *   transaction to persist or query using the prepared artifact.
+ *
+ * Time: O(T_prepare) + O(1). Space: O(|TPrepared|).
+ */
+export async function runPreparedIdbTransaction<TPrepared, TResult>(
+  prepareAsync: () => Promise<TPrepared>,
+  options: SyncIdbTransactionOptions,
+  mode: IDBTransactionMode,
+  runSyncTx: (prepared: TPrepared, store: IDBObjectStore, tx: IDBTransaction) => IDBRequest<TResult>,
+): Promise<TResult> {
+  const prepared = await prepareAsync();
+  return runSyncIdbTransaction(options, mode, (store, tx) => runSyncTx(prepared, store, tx));
+}
+
+function keyStoreRequest<T>(
+  mode: IDBTransactionMode,
+  run: (store: IDBObjectStore) => IDBRequest<T>,
+  idbFactory?: IDBFactory,
+): Promise<T> {
+  return runSyncIdbTransaction(
+    {
+      dbName: KEY_DB,
+      storeName: KEY_STORE,
+      version: 1,
+      ...(idbFactory ? { idbFactory } : {}),
+    },
+    mode,
+    (store) => run(store),
+  );
+}
+
+/**
  * Default provider: one non-extractable AES-GCM key per namespace, persisted in IndexedDB.
+ *
+ * All Web Crypto (`crypto.subtle.generateKey`) promises are awaited completely
+ * outside of any IndexedDB transaction so Safari/WebKit never auto-commits an
+ * open transaction with `TransactionInactiveError` (#357).
  *
  * Nothing here is cached in page memory beyond a single getKey() call (#251):
  * the key is a non-extractable `CryptoKey` handle resolved fresh from
@@ -91,11 +264,21 @@ export const indexedDbKeyProvider: LocalKeyProvider = {
       s.get(namespace),
     );
     if (existing) return existing;
-    const key = await crypto.subtle.generateKey(AES_GCM, false, ['encrypt', 'decrypt']);
+
+    // Phase 1 (async Web Crypto) settles before Phase 2 (synchronous IDB add).
+    let generatedKey: CryptoKey | null = null;
     try {
-      // `add` (not `put`) so a key created concurrently in another tab is never overwritten.
-      await keyStoreRequest('readwrite', (s) => s.add(key, namespace));
-      return key;
+      await runPreparedIdbTransaction(
+        async () => {
+          generatedKey = await crypto.subtle.generateKey(AES_GCM, false, ['encrypt', 'decrypt']);
+          return generatedKey;
+        },
+        { dbName: KEY_DB, storeName: KEY_STORE, version: 1 },
+        'readwrite',
+        // `add` (not `put`) so a key created concurrently in another tab is never overwritten.
+        (key, store) => store.add(key, namespace),
+      );
+      return generatedKey!;
     } catch {
       const winner = await keyStoreRequest<CryptoKey | undefined>('readonly', (s) =>
         s.get(namespace),
@@ -225,32 +408,16 @@ function artifactStoreRequest<T>(
   mode: IDBTransactionMode,
   run: (store: IDBObjectStore) => IDBRequest<T>,
 ): Promise<T> {
-  return new Promise((resolve, reject) => {
-    if (typeof indexedDB === 'undefined') {
-      return reject(new Error('IndexedDB is not supported in this environment.'));
-    }
-    const open = indexedDB.open(ARTIFACT_DB, 1);
-    open.onupgradeneeded = () => {
-      const db = open.result;
-      if (!db.objectStoreNames.contains(ARTIFACT_STORE)) {
-        db.createObjectStore(ARTIFACT_STORE, { keyPath: 'key' });
-      }
-    };
-    open.onerror = () => reject(open.error);
-    open.onsuccess = () => {
-      const db = open.result;
-      const tx = db.transaction(ARTIFACT_STORE, mode);
-      const request = run(tx.objectStore(ARTIFACT_STORE));
-      tx.oncomplete = () => {
-        db.close();
-        resolve(request.result);
-      };
-      tx.onabort = () => {
-        db.close();
-        reject(request.error ?? tx.error);
-      };
-    };
-  });
+  return runSyncIdbTransaction(
+    {
+      dbName: ARTIFACT_DB,
+      storeName: ARTIFACT_STORE,
+      version: 1,
+      storeOptions: { keyPath: 'key' },
+    },
+    mode,
+    (store) => run(store),
+  );
 }
 
 /**
@@ -924,6 +1091,22 @@ export const indexedDbKeyStoreEraser: KeyStoreEraser = {
   deleteEntry(dbName, storeName, key) {
     return new Promise((resolve, reject) => {
       if (typeof indexedDB === 'undefined') return resolve(false);
+      let settled = false;
+      let openedDb: IDBDatabase | null = null;
+      const finalize = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        if (openedDb) {
+          try {
+            openedDb.close();
+          } catch {
+            // Ignore close errors.
+          }
+          openedDb = null;
+        }
+        fn();
+      };
+
       // No version: never create or upgrade a database just to erase from it.
       const open = indexedDB.open(dbName);
       let missing = false;
@@ -932,27 +1115,30 @@ export const indexedDbKeyStoreEraser: KeyStoreEraser = {
         missing = true;
         open.transaction?.abort();
       };
-      open.onerror = () => (missing ? resolve(false) : reject(open.error));
+      open.onerror = () => finalize(() => (missing ? resolve(false) : reject(open.error)));
+      open.onblocked = () =>
+        finalize(() => reject(new EncryptedStoreError(`IndexedDB "${dbName}" open was blocked.`)));
       open.onsuccess = () => {
-        const db = open.result;
-        if (!db.objectStoreNames.contains(storeName)) {
-          db.close();
-          return resolve(false);
+        openedDb = open.result;
+        if (!openedDb.objectStoreNames.contains(storeName)) {
+          return finalize(() => resolve(false));
         }
-        const tx = db.transaction(storeName, 'readwrite');
-        const store = tx.objectStore(storeName);
-        const existing = store.count(key);
-        existing.onsuccess = () => {
-          if (existing.result > 0) store.delete(key);
-        };
-        tx.oncomplete = () => {
-          db.close();
-          resolve(existing.result > 0);
-        };
-        tx.onabort = () => {
-          db.close();
-          reject(tx.error);
-        };
+        try {
+          const tx = openedDb.transaction(storeName, 'readwrite');
+          const store = tx.objectStore(storeName);
+          let existed = false;
+          const existing = store.count(key);
+          existing.onsuccess = () => {
+            existed = existing.result > 0;
+            if (existed) store.delete(key);
+          };
+          existing.onerror = () => finalize(() => reject(existing.error ?? tx.error));
+          tx.oncomplete = () => finalize(() => resolve(existed));
+          tx.onabort = () => finalize(() => reject(tx.error));
+          tx.onerror = () => finalize(() => reject(tx.error));
+        } catch (err) {
+          finalize(() => reject(err));
+        }
       };
     });
   },
