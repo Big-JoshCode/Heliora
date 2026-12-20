@@ -12,6 +12,7 @@ process.env.NEXT_PUBLIC_ARBITRATION_CONTRACT_ID = contractId;
 // Loaded after the env vars above, because DISPUTE_CONFIG reads them at import time.
 const {
   DOCTOR_JOIN_GRACE_SECONDS,
+  buildDisputeResolutionOperation,
   buildResolveNoShowOperation,
   evaluateAttendance,
   verifyDisputeAttestation,
@@ -237,5 +238,36 @@ describe('buildResolveNoShowOperation', () => {
     });
     expect(Buffer.from(scValToNative(signatureArg)).toString('hex')).toBe(signed.signature);
     expect(signatureArg.bytes()).toHaveLength(64);
+  });
+});
+
+describe('buildDisputeResolutionOperation', () => {
+  it.each([
+    ['refund_patient', 'refund_patient'],
+    ['release_to_doctor', 'release_fee'],
+    ['split_50_50', 'split_fee'],
+  ] as const)('builds the %s Soroban escrow action', (action, expectedFunction) => {
+    const operation = buildDisputeResolutionOperation({
+      action,
+      escrowId: 'escrow-42',
+      patientAddress: patient,
+      doctorAddress: doctor,
+    });
+    const invoke = operation.body().invokeHostFunctionOp().hostFunction().invokeContract();
+    expect(invoke.functionName().toString()).toBe(expectedFunction);
+    expect(StrKey.encodeContract(invoke.contractAddress().contractId() as unknown as Buffer)).toBe(
+      contractId,
+    );
+  });
+
+  it('rejects missing escrow identifiers before building a Soroban operation', () => {
+    expect(() =>
+      buildDisputeResolutionOperation({
+        action: 'split_50_50',
+        escrowId: ' ',
+        patientAddress: patient,
+        doctorAddress: doctor,
+      }),
+    ).toThrow('An escrow ID is required');
   });
 });

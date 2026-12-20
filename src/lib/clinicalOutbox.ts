@@ -3,12 +3,26 @@ import { indexedDbKeyProvider } from '@/lib/encryptedLocalStore';
 import type { NewRecordPayload } from '@/types';
 
 export type OutboxStatus = 'pending' | 'syncing' | 'synced';
+export type ClinicalSyncPolicy = 'server_wins' | 'client_wins' | 'manual_merge';
 
 export interface ClinicalOutboxItem {
   id: string;
   status: OutboxStatus;
   createdAt: number;
   payload: NewRecordPayload;
+}
+
+export interface ClinicalResolutionAuditEntry {
+  id: string;
+  resolvedAt: number;
+  policy: Exclude<ClinicalSyncPolicy, 'manual_merge'>;
+  discardedClinicalNotes: boolean;
+}
+
+export interface ClinicalConflictResolution<T extends { notes?: string }> {
+  payload: T | null;
+  policy: ClinicalSyncPolicy;
+  discardedClinicalNotes: boolean;
 }
 
 interface StoredItem {
@@ -24,6 +38,99 @@ interface StoredItem {
 const DB_NAME = 'heliora-clinical-outbox';
 const STORE_NAME = 'records';
 const KEY_NAMESPACE = 'heliora-clinical-outbox';
+const SETTINGS_NAMESPACE = 'heliora-clinical-sync';
+
+function getLocalStorage(): Storage {
+  if (typeof localStorage === 'undefined') throw new Error('Local storage is unavailable.');
+  return localStorage;
+}
+
+function isClinicalSyncPolicy(value: unknown): value is ClinicalSyncPolicy {
+  return value === 'server_wins' || value === 'client_wins' || value === 'manual_merge';
+}
+
+function isAuditEntry(value: unknown): value is ClinicalResolutionAuditEntry {
+  if (!value || typeof value !== 'object') return false;
+  const entry = value as Partial<ClinicalResolutionAuditEntry>;
+  return (
+    typeof entry.id === 'string' &&
+    typeof entry.resolvedAt === 'number' &&
+    (entry.policy === 'server_wins' || entry.policy === 'client_wins') &&
+    typeof entry.discardedClinicalNotes === 'boolean'
+  );
+}
+
+function readAuditEntries(value: string | null): ClinicalResolutionAuditEntry[] {
+  if (!value) return [];
+  const parsed: unknown = JSON.parse(value);
+  if (!Array.isArray(parsed) || !parsed.every(isAuditEntry)) {
+    throw new Error('Clinical sync audit history is invalid.');
+  }
+  return parsed;
+}
+
+export async function getClinicalSyncPolicy(owner: string): Promise<ClinicalSyncPolicy> {
+  const hash = await ownerHash(owner);
+  const stored = getLocalStorage().getItem(`${SETTINGS_NAMESPACE}:${hash}:policy`);
+  if (stored === null) return 'manual_merge';
+  if (!isClinicalSyncPolicy(stored)) throw new Error('Saved clinical sync policy is invalid.');
+  return stored;
+}
+
+export async function setClinicalSyncPolicy(
+  owner: string,
+  policy: ClinicalSyncPolicy,
+): Promise<void> {
+  if (!isClinicalSyncPolicy(policy)) throw new Error('Clinical sync policy is invalid.');
+  const hash = await ownerHash(owner);
+  getLocalStorage().setItem(`${SETTINGS_NAMESPACE}:${hash}:policy`, policy);
+}
+
+export async function listClinicalResolutionAudit(
+  owner: string,
+): Promise<ClinicalResolutionAuditEntry[]> {
+  const hash = await ownerHash(owner);
+  return readAuditEntries(
+    getLocalStorage().getItem(`${SETTINGS_NAMESPACE}:${hash}:audit`),
+  ).sort((a, b) => b.resolvedAt - a.resolvedAt);
+}
+
+async function logClinicalResolution(
+  owner: string,
+  entry: ClinicalResolutionAuditEntry,
+): Promise<void> {
+  const hash = await ownerHash(owner);
+  const storage = getLocalStorage();
+  const key = `${SETTINGS_NAMESPACE}:${hash}:audit`;
+  const entries = readAuditEntries(storage.getItem(key));
+  storage.setItem(key, JSON.stringify([entry, ...entries].slice(0, 100)));
+}
+
+/** Applies a saved conflict policy and audits automated choices without storing note text. */
+export async function resolveClinicalConflict<T extends { notes?: string }>(
+  owner: string,
+  serverPayload: T,
+  clientPayload: T,
+  configuredPolicy?: ClinicalSyncPolicy,
+): Promise<ClinicalConflictResolution<T>> {
+  const policy = configuredPolicy ?? (await getClinicalSyncPolicy(owner));
+  if (policy === 'manual_merge') {
+    return { payload: null, policy, discardedClinicalNotes: false };
+  }
+
+  const payload = policy === 'server_wins' ? serverPayload : clientPayload;
+  const discardedClinicalNotes =
+    policy === 'server_wins'
+      ? Boolean(clientPayload.notes?.trim() && clientPayload.notes !== serverPayload.notes)
+      : Boolean(serverPayload.notes?.trim() && serverPayload.notes !== clientPayload.notes);
+  await logClinicalResolution(owner, {
+    id: crypto.randomUUID(),
+    resolvedAt: Date.now(),
+    policy,
+    discardedClinicalNotes,
+  });
+  return { payload, policy, discardedClinicalNotes };
+}
 
 function openDatabase(): Promise<IDBDatabase> {
   if (typeof indexedDB === 'undefined')

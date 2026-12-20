@@ -13,6 +13,10 @@
 
 import { Buffer } from 'buffer';
 import { Contract, Keypair, nativeToScVal, type xdr } from '@stellar/stellar-sdk';
+import {
+  buildRefundPatientInvocation,
+  buildReleaseFeeInvocation,
+} from '@/lib/teleMedicineEscrow';
 import type {
   AppointmentAttendance,
   AttendanceVerdict,
@@ -34,6 +38,15 @@ export interface AttendanceEvaluation {
   doctorJoinedAt: number | null;
   /** Earliest join (Unix s) of a patient session present within the appointment window, or null. */
   patientJoinedAt: number | null;
+}
+
+export type DisputeResolutionAction = 'refund_patient' | 'release_to_doctor' | 'split_50_50';
+
+export interface DisputeResolutionDetails {
+  action: DisputeResolutionAction;
+  escrowId: string;
+  patientAddress: string;
+  doctorAddress: string;
 }
 
 const toUnixSeconds = (iso: string) => Math.floor(new Date(iso).getTime() / 1000);
@@ -153,4 +166,41 @@ export function buildResolveNoShowOperation(signed: SignedDisputeAttestation): x
     attestationToScVal(signed),
     nativeToScVal(Buffer.from(signed.signature, 'hex')),
   );
+}
+
+/** Builds the Soroban escrow call selected by the arbitrator. */
+export function buildDisputeResolutionOperation(
+  details: DisputeResolutionDetails,
+): xdr.Operation {
+  if (!DISPUTE_CONFIG.arbitrationContractId) {
+    throw new Error('The arbitration escrow contract is not configured.');
+  }
+  if (!details.escrowId.trim()) throw new Error('An escrow ID is required to resolve a dispute.');
+
+  switch (details.action) {
+    case 'refund_patient':
+      return buildRefundPatientInvocation(
+        DISPUTE_CONFIG.arbitrationContractId,
+        details.escrowId,
+        details.patientAddress,
+        'arbitrator_refund',
+      );
+    case 'release_to_doctor':
+      return buildReleaseFeeInvocation(
+        DISPUTE_CONFIG.arbitrationContractId,
+        details.escrowId,
+        details.doctorAddress,
+      );
+    case 'split_50_50':
+      return new Contract(DISPUTE_CONFIG.arbitrationContractId).call(
+        'split_fee',
+        nativeToScVal(details.escrowId),
+        nativeToScVal(details.patientAddress, { type: 'address' }),
+        nativeToScVal(details.doctorAddress, { type: 'address' }),
+      );
+    default: {
+      const exhaustive: never = details.action;
+      throw new Error(`Unsupported dispute resolution: ${exhaustive}`);
+    }
+  }
 }

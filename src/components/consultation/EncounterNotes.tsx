@@ -8,6 +8,7 @@ import {
   useSaveEncounterNoteMutation,
   type EncounterNoteApi,
 } from '@/services/appointmentMutations';
+import { resolveClinicalConflict } from '@/lib/clinicalOutbox';
 import {
   createAutoSaveScheduler,
   createSoapDraftStore,
@@ -27,6 +28,7 @@ import {
 } from '@/lib/soapNotes';
 import type { EncounterNote } from '@/types';
 import { sanitizeText } from '@/lib/svgSanitizer';
+import { useWalletStore } from '@/store/useWalletStore';
 
 interface Props {
   appointmentId: string;
@@ -70,8 +72,11 @@ export default function EncounterNotes({
   const [localSavedAt, setLocalSavedAt] = useState<string | null>(null);
   const [remoteSavedAt, setRemoteSavedAt] = useState<string | null>(null);
   const [conflict, setConflict] = useState<EncounterNote | null>(null);
+  const [resolutionWarning, setResolutionWarning] = useState(false);
+  const [policyError, setPolicyError] = useState<string | null>(null);
   const [restoredDraft, setRestoredDraft] = useState(false);
   const [ready, setReady] = useState(false);
+  const { publicKey } = useWalletStore();
 
   const noteRef = useRef(note);
   noteRef.current = note;
@@ -91,6 +96,29 @@ export default function EncounterNotes({
   const saveMutation = useSaveEncounterNoteMutation(appointmentId, noteApi ? { noteApi } : {});
   const mutateRef = useRef(saveMutation.mutateAsync);
   mutateRef.current = saveMutation.mutateAsync;
+
+  const applyRemoteVersion = useCallback(
+    (remote: EncounterNote) => {
+      const parsed = parseSoapNote(remote.content);
+      schedulerRef.current?.cancel();
+      const sanitized = {
+        subjective: sanitizeText(parsed.subjective ?? ''),
+        objective: sanitizeText(parsed.objective ?? ''),
+        assessment: sanitizeText(parsed.assessment ?? ''),
+        plan: sanitizeText(parsed.plan ?? ''),
+      };
+      noteRef.current = sanitized;
+      baseRef.current = remote.updatedAt;
+      setNote(sanitized);
+      setRemoteSavedAt(remote.updatedAt);
+      setConflict(null);
+      setRestoredDraft(false);
+      setPolicyError(null);
+      setStatus('synced');
+      void draftStore.clear(appointmentId);
+    },
+    [appointmentId, draftStore],
+  );
 
   const writeLocal = useCallback(
     async (dirty: boolean) => {
@@ -123,12 +151,14 @@ export default function EncounterNotes({
         baseRef.current = saved.updatedAt;
         setRemoteSavedAt(saved.updatedAt);
         setConflict(null);
+        setPolicyError(null);
         // Edits made while the request was in flight are still pending.
         const stillPending = schedulerRef.current?.hasPendingRemote() ?? false;
         setStatus(stillPending ? 'unsaved' : 'synced');
         if (!stillPending) await writeLocal(false);
       } catch (err) {
         if (err instanceof EncounterNoteConflictError) {
+          schedulerRef.current?.cancel();
           setConflict(err.remote);
           setStatus('conflict');
           await writeLocal(true);
@@ -141,6 +171,53 @@ export default function EncounterNotes({
     },
     [writeLocal],
   );
+
+  useEffect(() => {
+    if (!conflict || !publicKey) return;
+    let active = true;
+    const resolve = async () => {
+      try {
+        const content = serializeSoapNote(noteRef.current);
+        const resolution = await resolveClinicalConflict(
+          publicKey,
+          { notes: conflict.content },
+          { notes: content },
+        );
+        if (!active || !resolution.payload) return;
+        setPolicyError(null);
+        if (resolution.policy === 'server_wins') {
+          if (resolution.discardedClinicalNotes) setResolutionWarning(true);
+          applyRemoteVersion(conflict);
+          return;
+        }
+
+        setStatus('syncing');
+        const saved = await mutateRef.current({
+          content,
+          baseUpdatedAt: conflict.updatedAt,
+          force: true,
+        });
+        if (!active) return;
+        baseRef.current = saved.updatedAt;
+        setRemoteSavedAt(saved.updatedAt);
+        setConflict(null);
+        const stillPending = schedulerRef.current?.hasPendingRemote() ?? false;
+        setStatus(stillPending ? 'unsaved' : 'synced');
+        if (resolution.discardedClinicalNotes) setResolutionWarning(true);
+        if (!stillPending) await writeLocal(false);
+      } catch (cause) {
+        if (!active) return;
+        const message =
+          cause instanceof Error ? cause.message : 'Could not apply the clinical sync policy.';
+        setPolicyError(message);
+        setStatus('conflict');
+      }
+    };
+    void resolve();
+    return () => {
+      active = false;
+    };
+  }, [applyRemoteVersion, conflict, publicKey, writeLocal]);
 
   useEffect(() => {
     const scheduler = createAutoSaveScheduler({
@@ -244,22 +321,7 @@ export default function EncounterNotes({
 
   function acceptRemote() {
     if (!conflict) return;
-    const parsed = parseSoapNote(conflict.content);
-    schedulerRef.current?.cancel();
-    const sanitized = {
-      subjective: sanitizeText(parsed.subjective ?? ''),
-      objective: sanitizeText(parsed.objective ?? ''),
-      assessment: sanitizeText(parsed.assessment ?? ''),
-      plan: sanitizeText(parsed.plan ?? ''),
-    };
-    noteRef.current = sanitized;
-    baseRef.current = conflict.updatedAt;
-    setNote(sanitized);
-    setRemoteSavedAt(conflict.updatedAt);
-    setConflict(null);
-    setRestoredDraft(false);
-    setStatus('synced');
-    void draftStore.clear(appointmentId);
+    applyRemoteVersion(conflict);
   }
 
   if (isLoading || !ready) {
@@ -273,8 +335,15 @@ export default function EncounterNotes({
         <SaveStatusIndicator status={status} localSavedAt={localSavedAt} remoteSavedAt={remoteSavedAt} />
       </div>
 
+      {resolutionWarning && (
+        <p role="alert" className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-xs text-amber-200">
+          The selected sync policy discarded clinical notes. Review the sync settings audit history.
+        </p>
+      )}
+
       {conflict && (
         <div role="alert" className="space-y-2 rounded-lg border border-yellow-500/40 bg-yellow-500/10 p-3 text-xs text-text-1">
+          {policyError && <p className="font-semibold text-red-400">{policyError}</p>}
           <p className="flex items-center gap-1.5 font-semibold text-yellow-700">
             <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
             This note was changed elsewhere at {fmtTime(conflict.updatedAt)}
