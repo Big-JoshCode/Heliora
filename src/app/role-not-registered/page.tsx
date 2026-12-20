@@ -5,6 +5,22 @@ export const dynamic = 'force-dynamic';
 import Link from 'next/link';
 import { useAuthStore } from '@/store/authStore';
 
+const ONBOARDING_ROLES = [
+  {
+    role: 'Patient',
+    description:
+      'Ask the platform administrator to assign the patient role to this wallet so you can manage your own records.',
+  },
+  {
+    role: 'Doctor',
+    description: 'Ask the platform administrator to assign the doctor role to this wallet.',
+  },
+  {
+    role: 'Hospital',
+    description: 'Ask the platform administrator to assign the hospital role to this wallet.',
+  },
+];
+
 export default function RoleNotRegisteredPage() {
   const { clearAuth } = useAuthStore();
 
@@ -32,6 +48,15 @@ export default function RoleNotRegisteredPage() {
         Your wallet is connected, but no role has been assigned to it on the Heliora
         platform. Please contact the platform administrator to have your role assigned.
       </p>
+
+      <ul className="mt-8 grid grid-cols-1 sm:grid-cols-3 gap-4 w-full max-w-3xl text-left">
+        {ONBOARDING_ROLES.map((card) => (
+          <li key={card.role} className="rounded-md border p-4">
+            <h2 className="text-base font-semibold text-text-1">{card.role}</h2>
+            <p className="mt-2 text-sm text-text-2">{card.description}</p>
+          </li>
+        ))}
+      </ul>
 
       <div className="mt-8 flex flex-col sm:flex-row items-center gap-4">
         <Link
