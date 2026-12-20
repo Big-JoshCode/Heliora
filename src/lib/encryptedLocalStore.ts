@@ -1193,3 +1193,262 @@ export async function destroyPatientMasterKeys(
   }
   return { destroyed, zeroizedBuffers };
 }
+
+/* ── Selective Offline Record Pinning & Protected Cache Partition (#355) ── */
+
+export const PINNED_RECORDS_NAMESPACE = 'heliora-pinned-records';
+export const LRU_RECORDS_NAMESPACE = 'heliora-lru-records';
+export const DEFAULT_LRU_CACHE_CAPACITY = 20;
+
+export interface PinnedRecordEntry<T = MedicalRecord> {
+  recordId: string;
+  data: T;
+  pinnedAt: number;
+}
+
+export interface LruRecordEntry<T = MedicalRecord> {
+  recordId: string;
+  data: T;
+  lastAccessedAt: number;
+}
+
+export interface PinnedCacheStats {
+  pinnedCount: number;
+  lruCount: number;
+  maxLruEntries: number;
+}
+
+export interface PinnedRecordCache<T = MedicalRecord> {
+  /** Persists a record in the protected pinned partition, excluded from LRU eviction. */
+  pin(owner: string, recordId: string, data: T): Promise<PinnedRecordEntry<T>>;
+  /** Removes a record from the protected pinned partition. */
+  unpin(owner: string, recordId: string): Promise<boolean>;
+  /** Returns whether `recordId` is currently pinned for `owner`. */
+  isPinned(owner: string, recordId: string): Promise<boolean>;
+  /** Lists all pinned record IDs for `owner`. */
+  listPinnedIds(owner: string): Promise<string[]>;
+  /** Lists all pinned entries for `owner`. */
+  listPinned(owner: string): Promise<Array<PinnedRecordEntry<T>>>;
+  /**
+   * Stores an unpinned record in the bounded LRU partition.
+   * No-op if the record is already pinned (protected partition takes precedence).
+   * Evicts least-recently-used unpinned entries when capacity is exceeded.
+   *
+   * Returns the evicted record IDs (if any).
+   */
+  cacheUnpinned(owner: string, recordId: string, data: T): Promise<string[]>;
+  /**
+   * Reads a record from the protected pinned partition first, then falls back
+   * to the LRU partition (promoting it to most-recently-used on hit).
+   */
+  get(owner: string, recordId: string): Promise<{ data: T; pinned: boolean } | null>;
+  /** Returns partition occupancy counts for `owner`. */
+  getStats(owner: string): Promise<PinnedCacheStats>;
+  /** Clears both partitions for `owner`. */
+  clear(owner: string): void;
+  /** Subscribes to pin/unpin changes for UI synchronization across components. */
+  subscribe(listener: PinnedChangeListener): () => void;
+}
+
+export type PinnedChangeListener = (event: {
+  owner: string;
+  recordId: string;
+  pinned: boolean;
+}) => void;
+
+type RecordEntryMap<E> = Record<string, E>;
+
+/**
+ * Creates a two-partition encrypted local cache:
+ * 1. Protected `pinned` partition (`heliora-pinned-records:<owner>`):
+ *    excluded from LRU eviction so mobile users' selected records remain offline.
+ * 2. Bounded `lru` partition (`heliora-lru-records:<owner>`):
+ *    insertion-ordered map where reads/writes promote to MRU and overflow evicts LRU.
+ *
+ * Complexity:
+ * - Lookup / LRU promotion / eviction: O(1) via JS Map insertion order.
+ * - Persistence: O(p) for the serialized partition size (bounded by maxLruEntries for LRU).
+ * - Space: O(P + min(U, maxLruEntries)), where P = pinned count, U = unpinned records seen.
+ */
+export function createPinnedRecordCache<T = MedicalRecord>(options?: {
+  pinnedNamespace?: string;
+  lruNamespace?: string;
+  maxLruEntries?: number;
+  keyProvider?: LocalKeyProvider;
+  storage?: () => Storage;
+}): PinnedRecordCache<T> {
+  const maxLruEntries = Math.max(0, options?.maxLruEntries ?? DEFAULT_LRU_CACHE_CAPACITY);
+  const listeners = new Set<PinnedChangeListener>();
+
+  const pinnedStore = createEncryptedLocalStore<RecordEntryMap<PinnedRecordEntry<T>>>({
+    namespace: options?.pinnedNamespace ?? PINNED_RECORDS_NAMESPACE,
+    ...(options?.keyProvider !== undefined ? { keyProvider: options.keyProvider } : {}),
+    ...(options?.storage !== undefined ? { storage: options.storage } : {}),
+  });
+
+  const lruStore = createEncryptedLocalStore<Array<[string, LruRecordEntry<T>]>>({
+    namespace: options?.lruNamespace ?? LRU_RECORDS_NAMESPACE,
+    ...(options?.keyProvider !== undefined ? { keyProvider: options.keyProvider } : {}),
+    ...(options?.storage !== undefined ? { storage: options.storage } : {}),
+  });
+
+  const notify = (owner: string, recordId: string, pinned: boolean) => {
+    for (const listener of listeners) {
+      try {
+        listener({ owner, recordId, pinned });
+      } catch {
+        // Isolate subscriber errors so cache mutations always settle cleanly.
+      }
+    }
+  };
+
+  const loadPinnedMap = async (owner: string): Promise<RecordEntryMap<PinnedRecordEntry<T>>> => {
+    try {
+      return (await pinnedStore.load(owner)) ?? {};
+    } catch {
+      return {};
+    }
+  };
+
+  const loadLruMap = async (owner: string): Promise<Map<string, LruRecordEntry<T>>> => {
+    try {
+      const entries = await lruStore.load(owner);
+      return new Map(entries ?? []);
+    } catch {
+      return new Map();
+    }
+  };
+
+  const saveLruMap = async (owner: string, map: Map<string, LruRecordEntry<T>>): Promise<void> => {
+    await lruStore.save(owner, Array.from(map.entries()));
+  };
+
+  return {
+    async pin(owner, recordId, data) {
+      const pinnedMap = await loadPinnedMap(owner);
+      const entry: PinnedRecordEntry<T> = {
+        recordId,
+        data,
+        pinnedAt: Date.now(),
+      };
+      pinnedMap[recordId] = entry;
+      await pinnedStore.save(owner, pinnedMap);
+
+      // Avoid duplicating the record across both partitions.
+      const lruMap = await loadLruMap(owner);
+      if (lruMap.delete(recordId)) {
+        await saveLruMap(owner, lruMap);
+      }
+
+      notify(owner, recordId, true);
+      return entry;
+    },
+
+    async unpin(owner, recordId) {
+      const pinnedMap = await loadPinnedMap(owner);
+      if (!Object.prototype.hasOwnProperty.call(pinnedMap, recordId)) return false;
+      delete pinnedMap[recordId];
+      await pinnedStore.save(owner, pinnedMap);
+      notify(owner, recordId, false);
+      return true;
+    },
+
+    async isPinned(owner, recordId) {
+      const pinnedMap = await loadPinnedMap(owner);
+      return Object.prototype.hasOwnProperty.call(pinnedMap, recordId);
+    },
+
+    async listPinnedIds(owner) {
+      const pinnedMap = await loadPinnedMap(owner);
+      return Object.keys(pinnedMap);
+    },
+
+    async listPinned(owner) {
+      const pinnedMap = await loadPinnedMap(owner);
+      return Object.values(pinnedMap);
+    },
+
+    async cacheUnpinned(owner, recordId, data) {
+      // Pinned partition is protected and never mirrored or evicted via LRU.
+      const pinnedMap = await loadPinnedMap(owner);
+      if (Object.prototype.hasOwnProperty.call(pinnedMap, recordId)) {
+        return [];
+      }
+      if (maxLruEntries === 0) return [];
+
+      const lruMap = await loadLruMap(owner);
+      // Delete before re-inserting so the key moves to the MRU tail in O(1).
+      lruMap.delete(recordId);
+      lruMap.set(recordId, {
+        recordId,
+        data,
+        lastAccessedAt: Date.now(),
+      });
+
+      const evicted: string[] = [];
+      while (lruMap.size > maxLruEntries) {
+        const oldestKey = lruMap.keys().next().value;
+        if (oldestKey === undefined) break;
+        lruMap.delete(oldestKey);
+        evicted.push(oldestKey);
+      }
+
+      await saveLruMap(owner, lruMap);
+      return evicted;
+    },
+
+    async get(owner, recordId) {
+      const pinnedMap = await loadPinnedMap(owner);
+      const pinnedEntry = pinnedMap[recordId];
+      if (pinnedEntry) {
+        return { data: pinnedEntry.data, pinned: true };
+      }
+
+      const lruMap = await loadLruMap(owner);
+      const lruEntry = lruMap.get(recordId);
+      if (!lruEntry) return null;
+
+      // Promote to MRU tail on read hit in O(1).
+      lruMap.delete(recordId);
+      const updated: LruRecordEntry<T> = { ...lruEntry, lastAccessedAt: Date.now() };
+      lruMap.set(recordId, updated);
+      await saveLruMap(owner, lruMap);
+      return { data: updated.data, pinned: false };
+    },
+
+    async getStats(owner) {
+      const pinnedMap = await loadPinnedMap(owner);
+      const lruMap = await loadLruMap(owner);
+      return {
+        pinnedCount: Object.keys(pinnedMap).length,
+        lruCount: lruMap.size,
+        maxLruEntries,
+      };
+    },
+
+    clear(owner) {
+      pinnedStore.clear(owner);
+      lruStore.clear(owner);
+    },
+
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
+let defaultPinnedRecordCacheSingleton: PinnedRecordCache<MedicalRecord> | null = null;
+
+/** Shared browser singleton for the selective offline pinned/LRU record cache. */
+export function getDefaultPinnedRecordCache(): PinnedRecordCache<MedicalRecord> {
+  if (!defaultPinnedRecordCacheSingleton) {
+    defaultPinnedRecordCacheSingleton = createPinnedRecordCache<MedicalRecord>({
+      keyProvider:
+        typeof indexedDB !== 'undefined' ? indexedDbKeyProvider : createMemoryKeyProvider(),
+    });
+  }
+  return defaultPinnedRecordCacheSingleton;
+}

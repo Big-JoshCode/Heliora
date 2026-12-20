@@ -6,6 +6,9 @@
  * Compressed transfer syntaxes are rejected rather than half-rendered.
  */
 
+import { runSyncIdbTransaction } from './encryptedLocalStore';
+import { createDicomThumbnailWorker } from './dicomThumbnailWorkerFactory';
+
 export interface DicomImage {
   rows: number;
   columns: number;
@@ -574,4 +577,467 @@ export function renderDicomToCanvas(
   const pixels = applyWindow(slice, options.center, options.width, options.invert ?? false);
   ctx.putImageData(new ImageData(pixels, image.columns, image.rows), 0, 0);
   return true;
+}
+
+/* ── Offline DICOM Thumbnail Generator & IndexedDB Cache (#353) ───── */
+
+export const DICOM_THUMBNAIL_SIZE = 128;
+export const DICOM_THUMBNAIL_DB = 'heliora-dicom-thumbnails';
+export const DICOM_THUMBNAIL_STORE = 'thumbnails';
+
+export interface DicomThumbnailRecord {
+  key: string;
+  dataUrl: string;
+  size: number;
+  cachedAt: number;
+}
+
+export interface DicomThumbnailCache {
+  get(key: string): Promise<string | null>;
+  set(key: string, dataUrl: string, size?: number): Promise<void>;
+  delete(key: string): Promise<void>;
+  clear(): Promise<void>;
+}
+
+/**
+ * Safari/WebKit-safe IndexedDB cache storing `128x128` DICOM thumbnail data URLs
+ * for instant offline image grid review.
+ *
+ * Time: O(1) indexed key lookup/put. Space: O(T * S) where S is PNG data URL size (~2–8 KB).
+ */
+export const indexedDbDicomThumbnailCache: DicomThumbnailCache = {
+  async get(key) {
+    if (typeof indexedDB === 'undefined') return null;
+    try {
+      const record = await runSyncIdbTransaction<DicomThumbnailRecord | undefined>(
+        {
+          dbName: DICOM_THUMBNAIL_DB,
+          storeName: DICOM_THUMBNAIL_STORE,
+          version: 1,
+          storeOptions: { keyPath: 'key' },
+        },
+        'readonly',
+        (store) => store.get(key),
+      );
+      return record?.dataUrl ?? null;
+    } catch {
+      return null;
+    }
+  },
+
+  async set(key, dataUrl, size = DICOM_THUMBNAIL_SIZE) {
+    if (typeof indexedDB === 'undefined') return;
+    try {
+      const record: DicomThumbnailRecord = {
+        key,
+        dataUrl,
+        size,
+        cachedAt: Date.now(),
+      };
+      await runSyncIdbTransaction(
+        {
+          dbName: DICOM_THUMBNAIL_DB,
+          storeName: DICOM_THUMBNAIL_STORE,
+          version: 1,
+          storeOptions: { keyPath: 'key' },
+        },
+        'readwrite',
+        (store) => store.put(record),
+      );
+    } catch {
+      // Non-critical if IndexedDB quota is exceeded.
+    }
+  },
+
+  async delete(key) {
+    if (typeof indexedDB === 'undefined') return;
+    try {
+      await runSyncIdbTransaction(
+        {
+          dbName: DICOM_THUMBNAIL_DB,
+          storeName: DICOM_THUMBNAIL_STORE,
+          version: 1,
+          storeOptions: { keyPath: 'key' },
+        },
+        'readwrite',
+        (store) => store.delete(key),
+      );
+    } catch {
+      // Ignore deletion errors.
+    }
+  },
+
+  async clear() {
+    if (typeof indexedDB === 'undefined') return;
+    try {
+      await runSyncIdbTransaction(
+        {
+          dbName: DICOM_THUMBNAIL_DB,
+          storeName: DICOM_THUMBNAIL_STORE,
+          version: 1,
+          storeOptions: { keyPath: 'key' },
+        },
+        'readwrite',
+        (store) => store.clear(),
+      );
+    } catch {
+      // Ignore clear errors.
+    }
+  },
+};
+
+/** In-memory thumbnail cache for unit tests and non-IndexedDB environments. */
+export function createMemoryDicomThumbnailCache(): DicomThumbnailCache {
+  const store = new Map<string, string>();
+  return {
+    async get(key) {
+      return store.get(key) ?? null;
+    },
+    async set(key, dataUrl) {
+      store.set(key, dataUrl);
+    },
+    async delete(key) {
+      store.delete(key);
+    },
+    async clear() {
+      store.clear();
+    },
+  };
+}
+
+export interface DownsampleThumbnailOptions {
+  center?: number;
+  width?: number;
+  invert?: boolean;
+}
+
+/**
+ * Downsamples a single DICOM grayscale slice into an aspect-preserving `targetSize x targetSize`
+ * RGBA buffer (letterboxed on black background).
+ *
+ * - Uses area averaging (box filter) when shrinking to avoid aliasing artifacts.
+ * - Uses bilinear sampling when the source dimension is smaller than `targetSize`.
+ * - Auto-windows to the slice's min/max range when no explicit window center/width is supplied.
+ *
+ * Time: O(srcRows * srcCols + targetSize^2).
+ * Space: O(targetSize^2) (fixed 64 KB RGBA output for 128x128).
+ */
+export function downsampleSliceToThumbnail(
+  slice: Float32Array,
+  srcCols: number,
+  srcRows: number,
+  targetSize = DICOM_THUMBNAIL_SIZE,
+  options: DownsampleThumbnailOptions = {},
+): Uint8ClampedArray<ArrayBuffer> {
+  if (srcCols <= 0 || srcRows <= 0 || targetSize <= 0) {
+    throw new DicomError('Invalid dimensions for DICOM thumbnail downsampling.');
+  }
+
+  // Determine intensity window (use embedded/explicit preset or auto min-max).
+  let center = options.center;
+  let width = options.width;
+  if (center === undefined || width === undefined || !Number.isFinite(center) || !Number.isFinite(width)) {
+    let min = Infinity;
+    let max = -Infinity;
+    for (let i = 0; i < slice.length; i++) {
+      const v = slice[i] ?? 0;
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
+    if (!Number.isFinite(min) || !Number.isFinite(max)) {
+      min = 0;
+      max = 1;
+    }
+    center = (min + max) / 2;
+    width = Math.max(max - min, 1);
+  }
+
+  const lo = center - width / 2;
+  const w = Math.max(width, 1);
+  const invert = options.invert ?? false;
+
+  const out = new Uint8ClampedArray(targetSize * targetSize * 4);
+  // Pre-fill opaque black background for aspect-ratio letterboxing.
+  for (let i = 3; i < out.length; i += 4) {
+    out[i] = 255;
+  }
+
+  const scale = Math.min(targetSize / srcCols, targetSize / srcRows);
+  const dstW = Math.max(1, Math.round(srcCols * scale));
+  const dstH = Math.max(1, Math.round(srcRows * scale));
+  const offsetX = Math.floor((targetSize - dstW) / 2);
+  const offsetY = Math.floor((targetSize - dstH) / 2);
+
+  for (let dy = 0; dy < dstH; dy++) {
+    const syStart = (dy * srcRows) / dstH;
+    const syEnd = ((dy + 1) * srcRows) / dstH;
+    const y0 = Math.floor(syStart);
+    const y1 = Math.min(srcRows, Math.max(y0 + 1, Math.ceil(syEnd)));
+
+    for (let dx = 0; dx < dstW; dx++) {
+      const sxStart = (dx * srcCols) / dstW;
+      const sxEnd = ((dx + 1) * srcCols) / dstW;
+      const x0 = Math.floor(sxStart);
+      const x1 = Math.min(srcCols, Math.max(x0 + 1, Math.ceil(sxEnd)));
+
+      let sampleValue: number;
+      if (srcCols >= dstW || srcRows >= dstH) {
+        // Area-averaging box filter over source pixels mapped to this thumbnail pixel.
+        let sum = 0;
+        let count = 0;
+        for (let sy = y0; sy < y1; sy++) {
+          const rowBase = sy * srcCols;
+          for (let sx = x0; sx < x1; sx++) {
+            sum += slice[rowBase + sx] ?? 0;
+            count++;
+          }
+        }
+        sampleValue = count > 0 ? sum / count : 0;
+      } else {
+        // Bilinear interpolation when upscaling tiny DICOM fixtures.
+        const sx = ((dx + 0.5) * srcCols) / dstW - 0.5;
+        const sy = ((dy + 0.5) * srcRows) / dstH - 0.5;
+        const ix = Math.max(0, Math.min(srcCols - 1, Math.floor(sx)));
+        const iy = Math.max(0, Math.min(srcRows - 1, Math.floor(sy)));
+        const ix2 = Math.min(srcCols - 1, ix + 1);
+        const iy2 = Math.min(srcRows - 1, iy + 1);
+        const fx = Math.max(0, sx - ix);
+        const fy = Math.max(0, sy - iy);
+        const v00 = slice[iy * srcCols + ix] ?? 0;
+        const v10 = slice[iy * srcCols + ix2] ?? 0;
+        const v01 = slice[iy2 * srcCols + ix] ?? 0;
+        const v11 = slice[iy2 * srcCols + ix2] ?? 0;
+        sampleValue =
+          (v00 * (1 - fx) + v10 * fx) * (1 - fy) + (v01 * (1 - fx) + v11 * fx) * fy;
+      }
+
+      const clamped = Math.max(0, Math.min(255, Math.round(((sampleValue - lo) / w) * 255)));
+      const gray = invert ? 255 - clamped : clamped;
+      const outIdx = ((dy + offsetY) * targetSize + (dx + offsetX)) * 4;
+      out[outIdx] = gray;
+      out[outIdx + 1] = gray;
+      out[outIdx + 2] = gray;
+      out[outIdx + 3] = 255;
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Generates a `128x128` thumbnail RGBA buffer directly from a DICOM `ArrayBuffer`.
+ * Used both inside `dicomThumbnail.worker.ts` and as an inline fallback when Workers
+ * are unavailable.
+ */
+export function buildDicomThumbnailPixels(
+  buf: ArrayBuffer,
+  options: { size?: number; frame?: number; invert?: boolean } = {},
+): { rgba: Uint8ClampedArray<ArrayBuffer>; size: number } {
+  const size = options.size ?? DICOM_THUMBNAIL_SIZE;
+  const image = parseDicomImage(buf);
+  const frameIdx = Math.max(0, Math.min(image.frames - 1, options.frame ?? 0));
+  const slice = image.slices[frameIdx]!;
+  const rgba = downsampleSliceToThumbnail(slice, image.columns, image.rows, size, {
+    ...(image.window ? { center: image.window.center, width: image.window.width } : {}),
+    ...(options.invert !== undefined ? { invert: options.invert } : {}),
+  });
+  return { rgba, size };
+}
+
+/** Encodes an RGBA pixel buffer of `size x size` into a PNG data URL via HTMLCanvasElement. */
+export function rgbaToThumbnailDataUrl(rgba: Uint8ClampedArray, size: number): string {
+  if (typeof document === 'undefined') {
+    throw new DicomError('Canvas encoding requires a browser document context.');
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new DicomError('Unable to acquire 2D canvas context for thumbnail encoding.');
+  }
+  const imageData =
+    typeof ctx.createImageData === 'function'
+      ? ctx.createImageData(size, size)
+      : new ImageData(size, size);
+  imageData.data.set(rgba);
+  ctx.putImageData(imageData, 0, 0);
+  return canvas.toDataURL('image/png');
+}
+
+export interface DicomThumbnailWorkerResponse {
+  id: string;
+  ok: boolean;
+  rgba?: ArrayBuffer;
+  dataUrl?: string;
+  size: number;
+  error?: string;
+}
+
+export interface GenerateDicomThumbnailOptions {
+  /** Cache key for IndexedDB persistence (defaults to `source` when a URL string is passed). */
+  cacheKey?: string;
+  /** Output square thumbnail dimension in pixels. Default: `128`. */
+  size?: number;
+  /** Frame index to preview for multi-frame DICOMs. Default: `0`. */
+  frame?: number;
+  invert?: boolean;
+  /** Thumbnail cache override (primarily for tests). */
+  cache?: DicomThumbnailCache;
+  /** Optional Web Worker instance override (for unit tests). */
+  worker?: Worker | null;
+  /** Optional fetch implementation override. */
+  fetchImpl?: typeof fetch;
+  /** Optional AbortSignal to cancel fetching / worker waiting. */
+  signal?: AbortSignal;
+  /** Optional timeout in ms waiting for the worker. Default: `15_000`. */
+  timeoutMs?: number;
+}
+
+let thumbnailWorkerSeq = 0;
+
+function runThumbnailInWorker(
+  worker: Worker,
+  buffer: ArrayBuffer,
+  size: number,
+  frame: number,
+  invert: boolean,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ dataUrl?: string; rgba?: Uint8ClampedArray; size: number }> {
+  const id = `dcm_thumb_${++thumbnailWorkerSeq}`;
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      worker.removeEventListener('message', onMessage);
+      worker.removeEventListener('error', onError);
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`DICOM thumbnail worker timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    const onAbort = () => {
+      cleanup();
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+
+    const onError = (err: ErrorEvent) => {
+      cleanup();
+      reject(new Error(err.message || 'DICOM thumbnail worker failed'));
+    };
+
+    const onMessage = (event: MessageEvent<DicomThumbnailWorkerResponse>) => {
+      if (!event.data || event.data.id !== id) return;
+      cleanup();
+      if (!event.data.ok) {
+        reject(new DicomError(event.data.error || 'Failed to generate DICOM thumbnail'));
+        return;
+      }
+      resolve({
+        size: event.data.size,
+        ...(event.data.dataUrl ? { dataUrl: event.data.dataUrl } : {}),
+        ...(event.data.rgba ? { rgba: new Uint8ClampedArray(event.data.rgba) } : {}),
+      });
+    };
+
+    worker.addEventListener('message', onMessage);
+    worker.addEventListener('error', onError);
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    // Clone only when transferring so callers keep their original buffer intact if needed.
+    const transferable = buffer.slice(0);
+    worker.postMessage({ id, buffer: transferable, size, frame, invert }, [transferable]);
+  });
+}
+
+/**
+ * Generates (or loads from IndexedDB cache) a `128x128` preview data URL for a DICOM image.
+ *
+ * 1. Checks IndexedDB cache first (`O(1)`) for instant offline grid rendering.
+ * 2. Downsamples pixel data inside a dedicated Web Worker (zero-copy `ArrayBuffer` transfer),
+ *    falling back cleanly to inline downsampling when Workers are unavailable.
+ * 3. Persists the resulting `data:image/png;base64,...` URL in IndexedDB.
+ */
+export async function generateDicomThumbnail(
+  source: ArrayBuffer | string,
+  options: GenerateDicomThumbnailOptions = {},
+): Promise<string> {
+  const size = options.size ?? DICOM_THUMBNAIL_SIZE;
+  const frame = options.frame ?? 0;
+  const invert = options.invert ?? false;
+  const cache = options.cache ?? indexedDbDicomThumbnailCache;
+  const cacheKey = options.cacheKey ?? (typeof source === 'string' ? source : undefined);
+
+  if (cacheKey) {
+    const cached = await cache.get(cacheKey);
+    if (cached) return cached;
+  }
+
+  let buffer: ArrayBuffer;
+  if (typeof source === 'string') {
+    const fetchFn = options.fetchImpl ?? fetch;
+    const response = await fetchFn(source, options.signal ? { signal: options.signal } : undefined);
+    if (!response.ok) {
+      throw new DicomError(`Failed to load DICOM image (${response.status})`);
+    }
+    buffer = await response.arrayBuffer();
+  } else {
+    buffer = source;
+  }
+
+  let dataUrl: string | null = null;
+  let workerInstance: Worker | null = options.worker !== undefined ? options.worker : null;
+  let shouldTerminateWorker = false;
+
+  if (options.worker === undefined) {
+    workerInstance = createDicomThumbnailWorker();
+    shouldTerminateWorker = workerInstance !== null;
+  }
+
+  try {
+    if (workerInstance) {
+      const workerResult = await runThumbnailInWorker(
+        workerInstance,
+        buffer,
+        size,
+        frame,
+        invert,
+        options.timeoutMs ?? 15_000,
+        options.signal,
+      );
+      if (workerResult.dataUrl) {
+        dataUrl = workerResult.dataUrl;
+      } else if (workerResult.rgba) {
+        dataUrl = rgbaToThumbnailDataUrl(workerResult.rgba, workerResult.size);
+      }
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    // Fall back to inline downsampling if the Web Worker fails or cannot run in this runtime.
+  } finally {
+    if (shouldTerminateWorker && workerInstance) {
+      workerInstance.terminate();
+    }
+  }
+
+  if (!dataUrl) {
+    const { rgba } = buildDicomThumbnailPixels(buffer, { size, frame, invert });
+    dataUrl = rgbaToThumbnailDataUrl(rgba, size);
+  }
+
+  if (cacheKey) {
+    await cache.set(cacheKey, dataUrl, size);
+  }
+
+  return dataUrl;
 }
