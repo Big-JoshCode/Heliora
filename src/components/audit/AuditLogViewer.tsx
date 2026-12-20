@@ -13,6 +13,9 @@ import {
   type AnchoredAuditRoot,
   type MerkleProof,
 } from '@/lib/merkleAudit';
+import type { Keypair } from '@stellar/stellar-sdk';
+import { recordEmergencyDisclosure } from '@/lib/breakGlassMultiSigProtocol';
+
 
 const HORIZON_URL = process.env.NEXT_PUBLIC_HORIZON_URL ?? 'https://horizon-testnet.stellar.org';
 
@@ -20,10 +23,12 @@ interface Props {
   isOpen: boolean;
   onClose: () => void;
   events: AuditEvent[];
+  emergencyPhysicianKeypair?: Keypair;
   selectedIndex: number;
 }
 
-export default function AuditLogViewer({ isOpen, onClose, events, selectedIndex }: Props) {
+export default function AuditLogViewer({ isOpen, onClose, events, selectedIndex,emergencyPhysicianKeypair,
+ }: Props) {
   const modalRef = useFocusTrap<HTMLDivElement>(isOpen, onClose);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -31,6 +36,33 @@ export default function AuditLogViewer({ isOpen, onClose, events, selectedIndex 
   const [proofValid, setProofValid] = useState<boolean | null>(null);
   const [anchor, setAnchor] = useState<AnchoredAuditRoot | null>(null);
   const [anchorValid, setAnchorValid] = useState<boolean | null>(null);
+const [justification, setJustification] = useState('');
+const [savingDisclosure, setSavingDisclosure] = useState(false);
+
+async function handleEmergencyDisclosure(event: AuditEvent) {
+  if (!emergencyPhysicianKeypair) {
+    setError('An authenticated emergency physician key is required.');
+    return;
+  }
+
+  setSavingDisclosure(true);
+  setError(null);
+  try {
+    await recordEmergencyDisclosure(
+      {
+        requestId: event.recordId,
+        patientAddress: event.subjectAddress,
+        justification,
+        physicianKeypair: emergencyPhysicianKeypair,
+      },
+    );
+    setJustification('');
+  } catch (err) {
+    setError(err instanceof Error ? err.message : 'Failed to save the disclosure.');
+  } finally {
+    setSavingDisclosure(false);
+  }
+}
 
   useEffect(() => {
     if (!isOpen) return;
@@ -108,6 +140,35 @@ export default function AuditLogViewer({ isOpen, onClose, events, selectedIndex 
             </div>
           </div>
         )}
+        {event.action === 'access_granted' && (
+  <form
+    className="mt-4 space-y-2 border-t border-border pt-3"
+    onSubmit={(e) => {
+      e.preventDefault();
+      void handleEmergencyDisclosure(event);
+    }}
+  >
+    <label className="block text-xs text-text-3" htmlFor="emergency-justification">
+      Emergency disclosure justification
+    </label>
+    <textarea
+      id="emergency-justification"
+      required
+      minLength={10}
+      value={justification}
+      onChange={(e) => setJustification(e.target.value)}
+      className="w-full rounded-md border border-border bg-surface p-2 text-sm text-text-1"
+      placeholder="Document the clinical emergency and why access was necessary"
+    />
+    <button
+      type="submit"
+      disabled={savingDisclosure || !emergencyPhysicianKeypair}
+      className="rounded-md bg-red-700 px-3 py-2 text-sm text-white disabled:opacity-50"
+    >
+      {savingDisclosure ? 'Signing and saving…' : 'Sign and save disclosure'}
+    </button>
+  </form>
+)}
       </div>
     </div>
   );
