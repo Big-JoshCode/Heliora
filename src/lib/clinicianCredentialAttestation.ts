@@ -244,6 +244,446 @@ class ClinicianCredentialAttestation {
       allValid,
     };
   }
+
+  /**
+   * Prepares a Soroban credential registry query for licenses expiring within
+   * `thresholdDays` based on explicit ledger timestamps (Unix seconds), rather
+   * than relying on storage entry TTLs which third parties can extend.
+   */
+  prepareExpiringRegistryQueryForSoroban(
+    thresholdDays = LICENSE_RENEWAL_WINDOW_DAYS,
+    nowSeconds = Math.floor(Date.now() / 1000),
+  ) {
+    return {
+      contractId: this.sorobanContractId,
+      networkPassphrase: this.networkPassphrase,
+      method: 'list_expiring_credentials',
+      params: {
+        now_timestamp: nowSeconds,
+        max_expires_at: nowSeconds + thresholdDays * SECONDS_PER_DAY,
+      },
+    };
+  }
+}
+
+/* ── Automated Medical License Renewal Verification Cron (#338) ────── */
+
+export const LICENSE_RENEWAL_WINDOW_DAYS = 30;
+export const CRITICAL_RENEWAL_WINDOW_DAYS = 7;
+export const SECONDS_PER_DAY = 86_400;
+export const DEFAULT_CRON_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
+export const DEFAULT_NOTICE_COOLDOWN_SECONDS = SECONDS_PER_DAY; // 24 hours
+export const LICENSE_RENEWAL_EVENT_NAME = 'heliora:license-renewal-notice';
+
+export type LicenseExpirySeverity = 'expired' | 'critical' | 'warning' | 'valid';
+export type ExpiringSeverity = Exclude<LicenseExpirySeverity, 'valid'>;
+export type RenewalNoticeChannel = 'email' | 'in_app';
+
+export interface RegisteredClinicianCredential extends CredentialAttestationData {
+  clinicianName?: string;
+  email?: string;
+  revoked?: boolean;
+}
+
+export interface ExpiringLicenseRecord {
+  credential: RegisteredClinicianCredential;
+  /** Exact remaining time in seconds (<= 0 when already expired). */
+  secondsRemaining: number;
+  /** Whole days remaining (<= 0 when expired or < 24h left; inspect `severity` for status). */
+  daysRemaining: number;
+  severity: ExpiringSeverity;
+  expiresAtIso: string;
+}
+
+export interface RenewalNoticeRecord {
+  noticeId: string;
+  clinicianAddress: string;
+  clinicianName: string;
+  licenseNumber: string;
+  credentialType: CredentialAttestationData['credentialType'];
+  daysRemaining: number;
+  severity: ExpiringSeverity;
+  channels: RenewalNoticeChannel[];
+  email?: string;
+  subject: string;
+  message: string;
+  dispatchedAt: number;
+  status: 'sent' | 'failed';
+  error?: string;
+}
+
+export interface CredentialRegistrySource {
+  listCredentials(): Promise<RegisteredClinicianCredential[]>;
+}
+
+export interface RenewalNoticeDispatcher {
+  sendEmail(params: {
+    to: string;
+    subject: string;
+    body: string;
+    licenseNumber: string;
+    clinicianAddress: string;
+  }): Promise<void>;
+  sendInApp(params: {
+    recipientAddress: string;
+    title: string;
+    message: string;
+    severity: ExpiringSeverity;
+    licenseNumber: string;
+  }): Promise<void>;
+}
+
+export interface LicenseRenewalCronReport {
+  runAt: number;
+  thresholdDays: number;
+  totalScanned: number;
+  expiringLicenses: ExpiringLicenseRecord[];
+  noticesDispatched: RenewalNoticeRecord[];
+  skippedDuplicateNotices: number;
+}
+
+export interface LicenseRenewalCronOptions {
+  registry: CredentialRegistrySource;
+  dispatcher?: RenewalNoticeDispatcher;
+  thresholdDays?: number;
+  /** Minimum seconds before re-sending a notice for the same license & severity tier. */
+  noticeCooldownSeconds?: number;
+  includeExpired?: boolean;
+  onReport?: (report: LicenseRenewalCronReport) => void;
+}
+
+/**
+ * Computes remaining seconds until `expiresAtSeconds` relative to `nowSeconds`.
+ *
+ * Time: O(1). Space: O(1).
+ */
+export function calculateSecondsUntilExpiration(
+  expiresAtSeconds: number,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): number {
+  return expiresAtSeconds - nowSeconds;
+}
+
+/**
+ * Computes whole days remaining until expiration using exact Unix-second math.
+ * Returns negative values for licenses expired more than 24h ago.
+ *
+ * Time: O(1). Space: O(1).
+ */
+export function calculateDaysUntilExpiration(
+  expiresAtSeconds: number,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): number {
+  return Math.floor((expiresAtSeconds - nowSeconds) / SECONDS_PER_DAY);
+}
+
+/**
+ * Classifies a medical license expiration timestamp against the renewal window:
+ * - `<= 0s`             -> `expired`
+ * - `<= 7 days`         -> `critical`
+ * - `< thresholdDays`   -> `warning` (strictly `< 30 days` by default)
+ * - `>= thresholdDays`  -> `valid`
+ *
+ * Time: O(1). Space: O(1).
+ */
+export function classifyLicenseExpiration(
+  expiresAtSeconds: number,
+  nowSeconds = Math.floor(Date.now() / 1000),
+  thresholdDays = LICENSE_RENEWAL_WINDOW_DAYS,
+): LicenseExpirySeverity {
+  const secondsRemaining = calculateSecondsUntilExpiration(expiresAtSeconds, nowSeconds);
+  if (secondsRemaining <= 0) return 'expired';
+  if (secondsRemaining <= CRITICAL_RENEWAL_WINDOW_DAYS * SECONDS_PER_DAY) return 'critical';
+  if (secondsRemaining < thresholdDays * SECONDS_PER_DAY) return 'warning';
+  return 'valid';
+}
+
+/**
+ * Filters a credential registry snapshot for non-revoked clinician licenses
+ * expiring in strictly less than `thresholdDays` (default 30 days), sorted
+ * ascending by urgency (`expiresAt` ascending).
+ *
+ * Time: O(N + K log K) where N is total credentials and K <= N are expiring.
+ * Space: O(K).
+ */
+export function findExpiringCredentials(
+  credentials: readonly RegisteredClinicianCredential[],
+  options?: {
+    nowSeconds?: number;
+    thresholdDays?: number;
+    includeExpired?: boolean;
+  },
+): ExpiringLicenseRecord[] {
+  const nowSeconds = options?.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const thresholdDays = options?.thresholdDays ?? LICENSE_RENEWAL_WINDOW_DAYS;
+  const includeExpired = options?.includeExpired ?? true;
+
+  const expiring: ExpiringLicenseRecord[] = [];
+  for (const credential of credentials) {
+    if (credential.revoked) continue;
+    const severity = classifyLicenseExpiration(credential.expiresAt, nowSeconds, thresholdDays);
+    if (severity === 'valid') continue;
+    if (severity === 'expired' && !includeExpired) continue;
+
+    const secondsRemaining = calculateSecondsUntilExpiration(credential.expiresAt, nowSeconds);
+    const daysRemaining = calculateDaysUntilExpiration(credential.expiresAt, nowSeconds);
+
+    expiring.push({
+      credential,
+      secondsRemaining,
+      daysRemaining,
+      severity,
+      expiresAtIso: new Date(credential.expiresAt * 1000).toISOString(),
+    });
+  }
+
+  expiring.sort((a, b) => a.credential.expiresAt - b.credential.expiresAt);
+  return expiring;
+}
+
+/** Builds standardized subject and body text for email & in-app renewal notices. */
+export function buildRenewalNoticeContent(record: ExpiringLicenseRecord): {
+  subject: string;
+  message: string;
+} {
+  const name =
+    record.credential.clinicianName ||
+    `${record.credential.clinicianAddress.slice(0, 6)}…${record.credential.clinicianAddress.slice(-4)}`;
+  const expiryDate = record.expiresAtIso.slice(0, 10);
+
+  if (record.severity === 'expired') {
+    const overdueDays = Math.abs(record.daysRemaining);
+    return {
+      subject: `[Action Required] Medical License ${record.credential.licenseNumber} Expired`,
+      message: `${name}, your ${record.credential.credentialType} license (${record.credential.licenseNumber}) expired on ${expiryDate}${overdueDays > 0 ? ` (${overdueDays}d ago)` : ''}. Submit renewed board documentation immediately to restore active prescribing privileges.`,
+    };
+  }
+
+  const remainingLabel =
+    record.daysRemaining === 0 ? 'less than 24 hours' : `${record.daysRemaining} day(s)`;
+
+  return {
+    subject: `[Renewal Notice] Medical License ${record.credential.licenseNumber} Expires in ${remainingLabel}`,
+    message: `${name}, your ${record.credential.credentialType} license (${record.credential.licenseNumber}) expires on ${expiryDate} (${remainingLabel} remaining). Upload renewed credentials to maintain uninterrupted clinical access.`,
+  };
+}
+
+/**
+ * Default renewal notice dispatcher: emits in-app CustomEvents in the browser
+ * and optionally POSTs email notices to a backend endpoint when configured.
+ */
+export function createDefaultRenewalNoticeDispatcher(options?: {
+  emailEndpoint?: string;
+  fetchImpl?: typeof fetch;
+}): RenewalNoticeDispatcher {
+  return {
+    async sendEmail(params) {
+      if (!options?.emailEndpoint) return;
+      const fetchFn = options.fetchImpl ?? fetch;
+      const response = await fetchFn(options.emailEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      if (!response.ok) {
+        throw new Error(`Renewal email endpoint responded with HTTP ${response.status}.`);
+      }
+    },
+    async sendInApp(params) {
+      if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+        window.dispatchEvent(new CustomEvent(LICENSE_RENEWAL_EVENT_NAME, { detail: params }));
+      }
+    },
+  };
+}
+
+/**
+ * Automated cron runner that polls the clinician credential registry for
+ * medical licenses expiring in < 30 days and dispatches deduplicated email
+ * and in-app renewal notices (#338).
+ *
+ * Complexity per run:
+ * - Time: O(N + K log K) for N registry credentials and K expiring entries;
+ *   O(1) deduplication lookup per expiring license via Map.
+ * - Space: O(K) for report entries and deduplication timestamps.
+ */
+export class LicenseRenewalVerificationCron {
+  private readonly registry: CredentialRegistrySource;
+  private readonly dispatcher: RenewalNoticeDispatcher;
+  private readonly thresholdDays: number;
+  private readonly noticeCooldownSeconds: number;
+  private readonly includeExpired: boolean;
+  private readonly onReport?: (report: LicenseRenewalCronReport) => void;
+
+  private readonly lastNotified = new Map<string, number>();
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private inFlightPromise: Promise<LicenseRenewalCronReport> | null = null;
+  private lastReport: LicenseRenewalCronReport | null = null;
+
+  constructor(options: LicenseRenewalCronOptions) {
+    this.registry = options.registry;
+    this.dispatcher = options.dispatcher ?? createDefaultRenewalNoticeDispatcher();
+    this.thresholdDays = options.thresholdDays ?? LICENSE_RENEWAL_WINDOW_DAYS;
+    this.noticeCooldownSeconds =
+      options.noticeCooldownSeconds ?? DEFAULT_NOTICE_COOLDOWN_SECONDS;
+    this.includeExpired = options.includeExpired ?? true;
+    if (options.onReport) {
+      this.onReport = options.onReport;
+    }
+  }
+
+  private dedupeKey(record: ExpiringLicenseRecord): string {
+    return `${record.credential.clinicianAddress}:${record.credential.licenseNumber}:${record.severity}`;
+  }
+
+  async dispatchNoticeFor(
+    record: ExpiringLicenseRecord,
+    nowSeconds = Math.floor(Date.now() / 1000),
+  ): Promise<RenewalNoticeRecord> {
+    const { subject, message } = buildRenewalNoticeContent(record);
+    const clinicianName =
+      record.credential.clinicianName ||
+      `${record.credential.clinicianAddress.slice(0, 6)}…${record.credential.clinicianAddress.slice(-4)}`;
+    const channels: RenewalNoticeChannel[] = [];
+    const noticeId = `rn_${record.credential.licenseNumber}_${nowSeconds}`;
+
+    try {
+      await this.dispatcher.sendInApp({
+        recipientAddress: record.credential.clinicianAddress,
+        title: subject,
+        message,
+        severity: record.severity,
+        licenseNumber: record.credential.licenseNumber,
+      });
+      channels.push('in_app');
+
+      if (record.credential.email) {
+        await this.dispatcher.sendEmail({
+          to: record.credential.email,
+          subject,
+          body: message,
+          licenseNumber: record.credential.licenseNumber,
+          clinicianAddress: record.credential.clinicianAddress,
+        });
+        channels.push('email');
+      }
+
+      this.lastNotified.set(this.dedupeKey(record), nowSeconds);
+
+      return {
+        noticeId,
+        clinicianAddress: record.credential.clinicianAddress,
+        clinicianName,
+        licenseNumber: record.credential.licenseNumber,
+        credentialType: record.credential.credentialType,
+        daysRemaining: record.daysRemaining,
+        severity: record.severity,
+        channels,
+        ...(record.credential.email ? { email: record.credential.email } : {}),
+        subject,
+        message,
+        dispatchedAt: nowSeconds,
+        status: 'sent',
+      };
+    } catch (err) {
+      return {
+        noticeId,
+        clinicianAddress: record.credential.clinicianAddress,
+        clinicianName,
+        licenseNumber: record.credential.licenseNumber,
+        credentialType: record.credential.credentialType,
+        daysRemaining: record.daysRemaining,
+        severity: record.severity,
+        channels,
+        ...(record.credential.email ? { email: record.credential.email } : {}),
+        subject,
+        message,
+        dispatchedAt: nowSeconds,
+        status: 'failed',
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async runOnce(nowSeconds = Math.floor(Date.now() / 1000)): Promise<LicenseRenewalCronReport> {
+    if (this.inFlightPromise) {
+      return this.inFlightPromise;
+    }
+
+    const execute = async (): Promise<LicenseRenewalCronReport> => {
+      try {
+        const credentials = await this.registry.listCredentials();
+        const expiringLicenses = findExpiringCredentials(credentials, {
+          nowSeconds,
+          thresholdDays: this.thresholdDays,
+          includeExpired: this.includeExpired,
+        });
+
+        const noticesDispatched: RenewalNoticeRecord[] = [];
+        let skippedDuplicateNotices = 0;
+
+        for (const record of expiringLicenses) {
+          const prevSentAt = this.lastNotified.get(this.dedupeKey(record));
+          if (
+            prevSentAt !== undefined &&
+            nowSeconds - prevSentAt < this.noticeCooldownSeconds
+          ) {
+            skippedDuplicateNotices++;
+            continue;
+          }
+
+          const notice = await this.dispatchNoticeFor(record, nowSeconds);
+          noticesDispatched.push(notice);
+        }
+
+        const report: LicenseRenewalCronReport = {
+          runAt: nowSeconds,
+          thresholdDays: this.thresholdDays,
+          totalScanned: credentials.length,
+          expiringLicenses,
+          noticesDispatched,
+          skippedDuplicateNotices,
+        };
+
+        this.lastReport = report;
+        this.onReport?.(report);
+        return report;
+      } finally {
+        this.inFlightPromise = null;
+      }
+    };
+
+    this.inFlightPromise = execute();
+    return this.inFlightPromise;
+  }
+
+  start(intervalMs = DEFAULT_CRON_INTERVAL_MS, runImmediately = true): void {
+    if (this.timer) return;
+    if (runImmediately) {
+      void this.runOnce();
+    }
+    this.timer = setInterval(() => {
+      void this.runOnce();
+    }, intervalMs);
+  }
+
+  stop(): void {
+    if (!this.timer) return;
+    clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  isRunning(): boolean {
+    return this.timer !== null;
+  }
+
+  getLastReport(): LicenseRenewalCronReport | null {
+    return this.lastReport;
+  }
+
+  clearNoticeHistory(): void {
+    this.lastNotified.clear();
+  }
 }
 
 export { ClinicianCredentialAttestation };
