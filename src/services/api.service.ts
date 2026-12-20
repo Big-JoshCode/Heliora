@@ -15,7 +15,14 @@ import {
   type RecordBundleDelta,
   type RecordBundleState,
 } from '@/lib/encryptedLocalStore';
+// Add this import, using the Sentry package already configured by the project.
+import * as Sentry from "@sentry/browser";
+import { getSafeErrorMessage } from "../lib/errorMessages";
 
+// In each API error handler, capture the original error before converting it
+// to a message for the UI:
+Sentry.captureException(error);
+const message = getSafeErrorMessage(error);
 /**
  * Shared axios instance for all API calls.
  * - `baseURL`: read from `NEXT_PUBLIC_API_URL` (empty string if unset, i.e. relative requests).
