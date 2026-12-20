@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { fetchAppointments } from '@/services/api.service';
 import { useCancelAppointmentMutation } from '@/services/appointmentMutations';
@@ -57,11 +57,24 @@ export default function UpcomingAppointments() {
     },
   });
 
-  const upcoming =
-    appointments?.filter((a) => a.status !== 'cancelled' && a.status !== 'completed') ?? [];
-
-  const canceled = appointments?.filter((a) => a.status === 'cancelled') ?? [];
-  const completed = appointments?.filter((a) => a.status === 'completed') ?? [];
+  // Single-pass O(N) partition of appointments by tab status.
+  const { upcoming, canceled, completed } = useMemo(() => {
+    const nextUpcoming: Appointment[] = [];
+    const nextCanceled: Appointment[] = [];
+    const nextCompleted: Appointment[] = [];
+    if (appointments) {
+      for (const appt of appointments) {
+        if (appt.status === 'cancelled') {
+          nextCanceled.push(appt);
+        } else if (appt.status === 'completed') {
+          nextCompleted.push(appt);
+        } else {
+          nextUpcoming.push(appt);
+        }
+      }
+    }
+    return { upcoming: nextUpcoming, canceled: nextCanceled, completed: nextCompleted };
+  }, [appointments]);
 
   const visibleAppointments = activeTab === 'upcoming' ? upcoming : activeTab === 'canceled' ? canceled : completed;
 

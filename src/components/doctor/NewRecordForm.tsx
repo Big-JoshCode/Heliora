@@ -4,12 +4,31 @@ import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { createRecord, fetchRecords } from '@/services/api.service';
 import DiagnosisCodeInput from './DiagnosisCodeInput';
-import { assessPediatricDose, checkMedicationInteractions } from '@/services/drugInteractionService';
+import {
+  assessPediatricDose,
+  checkMedicationInteractions,
+  hasSevereAllergyConflict,
+  MIN_OVERRIDE_REASON_LENGTH,
+  validateOverrideReason,
+} from '@/services/drugInteractionService';
 import { useWalletStore } from '@/store/useWalletStore';
 import { STELLAR_CONFIG } from '@/lib/stellar';
 import { TransactionBuilder, Networks, Operation, Asset, Memo, StrKey } from '@stellar/stellar-sdk';
 import type { DiagnosisCode, MedicationCheckResult } from '@/types';
-import { AlertTriangle, AlertOctagon, ShieldAlert, Info, ShieldCheck, Clock } from 'lucide-react';
+import {
+  AlertTriangle,
+  AlertOctagon,
+  ShieldAlert,
+  Info,
+  ShieldCheck,
+  Clock,
+  Mic,
+  Pause,
+  Play,
+  Square,
+} from 'lucide-react';
+import { appendDictation } from '@/lib/dictation';
+import { useDictation } from '@/hooks/useDictation';
 import {
   buildIssuePrescriptionClaimInvocation,
   computeExpirationCountdown,
@@ -53,6 +72,7 @@ export default function NewRecordForm({
 
   const [checkResult, setCheckResult] = useState<MedicationCheckResult | null>(null);
   const [isChecking, setIsChecking] = useState(false);
+  const [overrideTouched, setOverrideTouched] = useState(false);
   const [zkThreshold, setZkThreshold] = useState<number>(20);
   const [zkStatus, setZkStatus] = useState<'idle' | 'verified' | 'exceeded'>('idle');
   const [patientAgeInput, setPatientAgeInput] = useState(
@@ -166,19 +186,36 @@ export default function NewRecordForm({
 
   // Extract allergies from props and past medical notes
   const documentedAllergies = useMemo(() => {
-    const list = new Set<string>(patientAllergies);
+    const list = new Set<string>(patientAllergies.map((a) => a.trim()).filter(Boolean));
     if (patientRecords) {
       patientRecords.forEach((r) => {
-        const text = `${r.diagnosis || ''} ${r.notes || ''}`.toLowerCase();
+        const raw = `${r.diagnosis || ''} ${r.notes || ''}`;
+        const text = raw.toLowerCase();
         if (text.includes('penicillin')) list.add('penicillin');
         if (text.includes('sulfa')) list.add('sulfa');
         if (text.includes('aspirin')) list.add('aspirin');
         if (text.includes('nsaid')) list.add('nsaids');
         if (text.includes('codeine') || text.includes('opioid')) list.add('opioids');
+        const notedAllergyRegex = /(?:allergic\s+to|allergy\s*[:\-])\s*([a-z0-9\s-]{3,40})/gi;
+        let match: RegExpExecArray | null;
+        while ((match = notedAllergyRegex.exec(raw)) !== null) {
+          const captured = match[1]?.split(/[.,;\n]/)[0]?.trim();
+          if (captured) list.add(captured);
+        }
       });
     }
     return Array.from(list);
   }, [patientRecords, patientAllergies]);
+
+  // Hands-free clinical voice dictation (#311)
+  const handleDictatedText = useCallback((dictated: string) => {
+    setForm((current) => ({
+      ...current,
+      notes: appendDictation(current.notes, dictated),
+    }));
+  }, []);
+
+  const dictation = useDictation(handleDictatedText);
 
   // Extract numerical dosage in mg for ZK boundary check (#214)
   const extractedDosageMg = useMemo(() => {
@@ -248,14 +285,19 @@ export default function NewRecordForm({
     };
   }, [form.prescription, activeMedications, documentedAllergies]);
 
+  const hasSevereAllergy = hasSevereAllergyConflict(checkResult);
+
   const requiresOverride = !!(
     checkResult &&
     (checkResult.hasSevereContraindications || checkResult.hasAllergyConflicts)
   );
 
-  const canSubmit =
-    !requiresOverride ||
-    (form.overrideRationale.trim().length >= 10 && form.acknowledgeRisk);
+  const overrideValidation = useMemo(
+    () => validateOverrideReason(form.overrideRationale),
+    [form.overrideRationale],
+  );
+
+  const canSubmit = !requiresOverride || (overrideValidation.valid && form.acknowledgeRisk);
 
   const CLINICAL_MACROS: Record<string, { prescription?: string; notes?: string }> = {
     htn: {
@@ -296,7 +338,23 @@ export default function NewRecordForm({
 
   const mutation = useMutation({
     mutationFn: async () => {
-      if (requiresOverride && !canSubmit) {
+      // Close the 200ms debounce window: always verify allergies & interactions before submission.
+      if (form.prescription.trim()) {
+        const latestCheck = await checkMedicationInteractions({
+          proposedPrescription: form.prescription,
+          activeMedications,
+          allergies: documentedAllergies,
+        });
+        setCheckResult(latestCheck);
+        const latestRequiresOverride =
+          latestCheck.hasSevereContraindications || latestCheck.hasAllergyConflicts;
+        const latestValidation = validateOverrideReason(form.overrideRationale);
+        if (latestRequiresOverride && (!latestValidation.valid || !form.acknowledgeRisk)) {
+          setOverrideTouched(true);
+          throw new Error('Physician override rationale and risk acknowledgment are required.');
+        }
+      } else if (requiresOverride && !canSubmit) {
+        setOverrideTouched(true);
         throw new Error('Physician override rationale and risk acknowledgment are required.');
       }
 
@@ -415,6 +473,8 @@ export default function NewRecordForm({
       });
       setDx(null);
       setCheckResult(null);
+      setOverrideTouched(false);
+      dictation.stop();
       if (!result.queuedOffline) onSuccess();
     },
   });
@@ -430,6 +490,10 @@ export default function NewRecordForm({
     <form
       onSubmit={(e) => {
         e.preventDefault();
+        if (requiresOverride && !canSubmit) {
+          setOverrideTouched(true);
+          return;
+        }
         mutation.mutate();
       }}
       className="space-y-4"
@@ -755,12 +819,13 @@ export default function NewRecordForm({
         )}
       </div>
 
-      {/* High-Visibility Medication & Allergy Conflict Warnings Banner */}
+      {/* High-Visibility Persistent Medication & Severe Allergy Conflict Warning Banner (#314) */}
       {checkResult && checkResult.hasConflicts && (
         <div
-          className={`rounded-lg border p-4 space-y-3 ${
+          data-testid={hasSevereAllergy ? 'allergy-warning-banner' : 'medication-warning-banner'}
+          className={`rounded-lg border-2 p-4 space-y-3 ${
             requiresOverride
-              ? 'bg-red-50 border-red-300 text-red-950'
+              ? 'bg-red-50 border-red-400 text-red-950'
               : 'bg-amber-50 border-amber-300 text-amber-950'
           }`}
           role="alert"
@@ -773,9 +838,11 @@ export default function NewRecordForm({
               <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
             )}
             <h4 className="font-bold text-sm">
-              {requiresOverride
-                ? 'CRITICAL CONTRAINDICATION & ALLERGY CONFLICT WARNING'
-                : 'Medication Interaction Alert'}
+              {hasSevereAllergy
+                ? 'SEVERE PATIENT ALLERGY WARNING — PRESCRIPTION CONTRAINDICATED'
+                : requiresOverride
+                  ? 'CRITICAL CONTRAINDICATION & ALLERGY CONFLICT WARNING'
+                  : 'Medication Interaction Alert'}
             </h4>
           </div>
 
@@ -811,20 +878,43 @@ export default function NewRecordForm({
             ))}
           </div>
 
-          {/* Mandatory Override Rationale for severe contraindications */}
+          {/* Mandatory Override Reason for severe allergies & contraindications */}
           {requiresOverride && (
             <div className="pt-2 border-t border-red-200 space-y-2">
-              <label className="block text-xs font-bold text-red-900">
-                Prescribing Physician Override Rationale *
+              <label
+                htmlFor="override-reason-input"
+                className="block text-xs font-bold text-red-900"
+              >
+                Override Reason (Prescribing Physician Rationale) *
               </label>
               <textarea
+                id="override-reason-input"
                 required
+                aria-required="true"
+                aria-invalid={overrideTouched && !overrideValidation.valid}
+                aria-describedby="override-reason-hint"
                 rows={2}
                 value={form.overrideRationale}
-                onChange={(e) => setForm((f) => ({ ...f, overrideRationale: e.target.value }))}
+                onChange={(e) => {
+                  setOverrideTouched(true);
+                  setForm((f) => ({ ...f, overrideRationale: e.target.value }));
+                }}
+                onBlur={() => setOverrideTouched(true)}
                 placeholder="State clinical justification, laboratory safeguards, or mitigation strategy to proceed despite contraindication…"
                 className="w-full rounded-md border border-red-300 bg-white px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-red-500"
               />
+              <p
+                id="override-reason-hint"
+                className={`text-2xs ${
+                  overrideTouched && !overrideValidation.valid
+                    ? 'text-red-700 font-semibold'
+                    : 'text-red-800/80'
+                }`}
+              >
+                {overrideTouched && overrideValidation.error
+                  ? overrideValidation.error
+                  : `Minimum ${MIN_OVERRIDE_REASON_LENGTH} characters required to document clinical override.`}
+              </p>
               <label className="flex items-start gap-2 text-xs text-red-900 font-medium cursor-pointer">
                 <input
                   type="checkbox"
@@ -842,10 +932,99 @@ export default function NewRecordForm({
       )}
 
       <div>
-        <div className="flex items-center justify-between mb-1">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
           <label className="block text-xs font-medium text-text-2">Notes & Clinical Observations</label>
-          <span className="text-2xs text-text-3 font-mono">Type .htn, .dm2, .amox, .asthma, .fu to expand clinical macros</span>
+          <div className="flex items-center gap-2">
+            {/* Hands-Free Voice Dictation Controls & Live Microphone Waveform Indicator (#311) */}
+            {dictation.status === 'idle' ? (
+              <button
+                type="button"
+                onClick={dictation.start}
+                disabled={!dictation.supported}
+                title={
+                  dictation.supported
+                    ? 'Start hands-free voice dictation (supports commands like "period", "new paragraph")'
+                    : 'Speech recognition is not supported in this browser'
+                }
+                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-card px-2.5 py-1 text-2xs font-medium text-text-1 hover:bg-surface-hover disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+              >
+                <Mic className="w-3 h-3 text-green" />
+                <span>Dictate</span>
+              </button>
+            ) : (
+              <div className="inline-flex items-center gap-1.5 rounded-md border border-green/40 bg-green/10 px-2 py-1">
+                {dictation.status === 'listening' && (
+                  <div
+                    role="status"
+                    aria-label="Live microphone waveform"
+                    data-testid="dictation-waveform"
+                    className="flex items-end gap-0.5 h-3.5 px-1"
+                  >
+                    {dictation.waveformBars.map((level, idx) => (
+                      <span
+                        key={idx}
+                        data-testid="waveform-bar"
+                        className="w-0.5 rounded-full bg-green transition-all duration-75"
+                        style={{
+                          height: `${Math.max(25, Math.round(level * 100))}%`,
+                        }}
+                      />
+                    ))}
+                  </div>
+                )}
+                <span className="text-2xs font-semibold text-text-1">
+                  {dictation.status === 'listening' ? 'Listening' : 'Paused'}
+                </span>
+                {dictation.status === 'listening' ? (
+                  <button
+                    type="button"
+                    onClick={dictation.pause}
+                    aria-label="Pause dictation"
+                    className="inline-flex items-center gap-1 rounded border border-border bg-surface-card px-1.5 py-0.5 text-2xs text-text-1 hover:bg-surface-hover"
+                  >
+                    <Pause className="w-2.5 h-2.5" />
+                    <span>Pause</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={dictation.resume}
+                    aria-label="Resume dictation"
+                    className="inline-flex items-center gap-1 rounded border border-border bg-surface-card px-1.5 py-0.5 text-2xs text-text-1 hover:bg-surface-hover"
+                  >
+                    <Play className="w-2.5 h-2.5" />
+                    <span>Resume</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={dictation.stop}
+                  aria-label="Stop dictation"
+                  className="inline-flex items-center gap-1 rounded border border-red-300 bg-red-50 px-1.5 py-0.5 text-2xs text-red-700 hover:bg-red-100"
+                >
+                  <Square className="w-2.5 h-2.5" />
+                  <span>Stop</span>
+                </button>
+              </div>
+            )}
+            <span className="text-2xs text-text-3 font-mono hidden sm:inline">
+              Type .htn, .dm2, .amox, .asthma, .fu to expand clinical macros
+            </span>
+          </div>
         </div>
+        {dictation.interim && (
+          <p
+            data-testid="dictation-interim"
+            className="mb-1.5 rounded border border-green/30 bg-green/5 px-2.5 py-1 text-xs italic text-text-2"
+          >
+            Dictating: {dictation.interim}
+          </p>
+        )}
+        {dictation.error && (
+          <p role="alert" className="mb-1.5 text-2xs font-medium text-red-600">
+            {dictation.error}
+          </p>
+        )}
         <SoapTemplateSelector
           onInsert={applySoapTemplate}
           ownerKey={publicKey}
