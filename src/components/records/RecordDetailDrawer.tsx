@@ -10,6 +10,7 @@ import { indexedDbRecordPdfCache, type RecordPdfBinaryCache } from '@/lib/offlin
 import type { PdfEngine } from '@/lib/offlinePdfViewer';
 import { useWalletStore } from '@/store/useWalletStore';
 import { sanitizeText } from '@/lib/svgSanitizer';
+import { useFocusTrap } from '@/hooks/useFocusTrap';
 import {
   createMemoryKeyProvider,
   createRecordVersionStore,
@@ -48,6 +49,7 @@ interface DiffSegment {
   type: 'added' | 'deleted' | 'unchanged';
   value: string;
 }
+ const drawerRef = useFocusTrap<HTMLDivElement>(true, onClose);
 
 function computeDiff(original: string, updated: string): DiffSegment[] {
   if (!original && !updated) return [];
@@ -229,7 +231,7 @@ export default function RecordDetailDrawer({
   return (
     <div
       className="fixed inset-0 z-50 flex justify-end bg-black/40 backdrop-blur-sm"
-      onClick={onClose}
+      onClick={onClose} ref={drawerRef}
       role="dialog"
       aria-modal="true"
       aria-labelledby="record-detail-title"
